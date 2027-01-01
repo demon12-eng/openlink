@@ -82,6 +82,31 @@ pub(crate) fn with_activity<T>(
 struct Open {
     stream: AudioStream,
     failed: Arc<AtomicBool>,
+    /// Gaps the system had already counted when the buffer was last made larger.
+    xruns: i32,
+}
+
+/// What the system keeps buffered of the game's sound, in bursts (4 ms each on the Quest 3). It
+/// fills all it is given, 32 ms if left alone, and every millisecond is heard as delay.
+const OUTPUT_BURSTS: i32 = 2;
+
+impl Open {
+    /// Gives the output one more burst if the sound had gaps since the last look.
+    fn grow_if_gaps(&mut self) {
+        let xruns = self.stream.x_run_count();
+        if xruns <= self.xruns {
+            return;
+        }
+        self.xruns = xruns;
+        let (size, most) = (self.stream.buffer_size_in_frames(), self.stream.buffer_capacity_in_frames());
+        let want = (size + self.stream.frames_per_burst()).min(most);
+        if want > size {
+            match self.stream.set_buffer_size_in_frames(want) {
+                Ok(now) => log::info!("audio: gaps in the sound ({xruns}); buffer {size} -> {now} frames"),
+                Err(e) => log::warn!("audio: cannot enlarge the buffer: {e}"),
+            }
+        }
+    }
 }
 
 impl Drop for Open {
@@ -121,11 +146,14 @@ pub fn spawn(
                 follow(&mut output, want_out, &mut output_retry, "speakers", || open_output(speakers.clone()));
                 follow(&mut input, want_in, &mut input_retry, "microphone", || open_input(mic.clone()));
 
+                if let Some(o) = &mut output {
+                    o.grow_if_gaps();
+                }
                 if output.is_some() && last_log.elapsed() >= Duration::from_secs(10) {
                     let jb = speakers.lock().unwrap();
                     let s = jb.stats;
                     log::info!(
-                        "audio: buffered {:.1} ms; {} packets, {} lost, {} late, {} underruns, {} dropped / {} repeated frames; {} output xruns",
+                        "audio: buffered {:.1} ms; {} packets, {} lost, {} late, {} underruns, {} dropped / {} repeated frames; {} output xruns, {} frames in the system",
                         jb.level() as f32 * 1e3 / SAMPLE_RATE as f32,
                         s.packets,
                         s.lost,
@@ -134,6 +162,7 @@ pub fn spawn(
                         s.dropped_frames,
                         s.repeated_frames,
                         output.as_ref().map_or(0, |o| o.stream.x_run_count()),
+                        output.as_ref().map_or(0, |o| o.stream.buffer_size_in_frames()),
                     );
                     last_log = Instant::now();
                 }
@@ -208,8 +237,11 @@ fn open_output(speakers: Arc<Mutex<JitterBuffer>>) -> ndk::audio::Result<Open> {
             AudioCallbackResult::Continue
         }))
         .open_stream()?;
+    if let Err(e) = stream.set_buffer_size_in_frames(OUTPUT_BURSTS * stream.frames_per_burst()) {
+        log::warn!("audio: cannot shorten the buffer: {e}");
+    }
     stream.request_start()?;
-    Ok(Open { stream, failed })
+    Ok(Open { stream, failed, xruns: 0 })
 }
 
 fn open_input(mic: Arc<Mutex<MicSender>>) -> ndk::audio::Result<Open> {
@@ -226,5 +258,5 @@ fn open_input(mic: Arc<Mutex<MicSender>>) -> ndk::audio::Result<Open> {
         }))
         .open_stream()?;
     stream.request_start()?;
-    Ok(Open { stream, failed })
+    Ok(Open { stream, failed, xruns: 0 })
 }
