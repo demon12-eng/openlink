@@ -330,6 +330,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         info,
                         last_hmd: None,
                         lost_hmd: (0, None),
+                        vibration: Default::default(),
                         app: app.clone(),
                     };
                     start_client(app.clone(), tracking, link.clone(), stop.clone());

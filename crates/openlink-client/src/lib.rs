@@ -14,6 +14,7 @@
 //! The microphone goes the other way through [`Client::microphone`], from whatever thread the
 //! platform records on.
 
+pub mod haptics;
 pub mod pacing;
 pub mod status;
 
@@ -36,6 +37,8 @@ pub trait TrackingSource {
     /// Sample every device **at** `time_ns` (headset clock). No forward prediction.
     fn sample(&mut self, time_ns: i64) -> TrackingSample;
     fn haptics(&mut self, _pulse: HapticPulse) {}
+    /// Called every round, after the pulses that came in: time to end a vibration.
+    fn haptics_tick(&mut self) {}
     /// Read every [`STATUS_PERIOD`] on the tracking thread, so it must be quick; `None` if
     /// this source has no batteries to report.
     fn battery(&mut self) -> Option<Batteries> {
@@ -378,6 +381,7 @@ impl Client {
             while let Ok(p) = self.haptics.try_recv() {
                 source.haptics(p);
             }
+            source.haptics_tick();
 
             next += period;
             let now = Instant::now();

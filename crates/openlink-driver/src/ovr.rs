@@ -275,6 +275,10 @@ impl VREvent_t {
     pub fn event_type(&self) -> u32 {
         u32::from_ne_bytes(self.0[0..4].try_into().unwrap())
     }
+    /// Seconds since it happened.
+    pub fn age_s(&self) -> f32 {
+        f32::from_ne_bytes(self.0[8..12].try_into().unwrap())
+    }
     pub fn haptic(&self) -> VREvent_HapticVibration_t {
         let d = &self.0[VREVENT_DATA_OFFSET..];
         let u64_at = |o: usize| u64::from_ne_bytes(d[o..o + 8].try_into().unwrap());

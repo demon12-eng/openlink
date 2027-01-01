@@ -161,6 +161,7 @@ unsafe extern "C" fn provider_run_frame(_this: *mut c_void) {
             let kind = ev.event_type();
             if kind == VREvent_Input_HapticVibration {
                 forward_haptic(&ev.haptic());
+                HAPTIC_AGE.lock().unwrap().add(ev.age_s());
             } else if kind == VREvent_SteamVRSectionSettingChanged {
                 preferred_refresh_rate_changed();
             }
@@ -193,6 +194,33 @@ fn preferred_refresh_rate_changed() {
     log::info!("SteamVR's refresh rate set to {hz} Hz (streaming at {current} Hz); asking the server");
     if let Some(link) = LINK.lock().unwrap().as_ref() {
         link.send(&FromDriver::RefreshRate { hz });
+    }
+}
+
+/// How long vibrations waited in SteamVR before it let us read them, logged every ten seconds.
+struct HapticAge {
+    count: u32,
+    sum_s: f32,
+    max_s: f32,
+    logged: Option<std::time::Instant>,
+}
+
+static HAPTIC_AGE: Mutex<HapticAge> = Mutex::new(HapticAge { count: 0, sum_s: 0.0, max_s: 0.0, logged: None });
+
+impl HapticAge {
+    fn add(&mut self, age_s: f32) {
+        self.count += 1;
+        self.sum_s += age_s;
+        self.max_s = self.max_s.max(age_s);
+        if self.logged.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+            log::info!(
+                "vibration: {} pulses, waited {:.1} ms on average, {:.1} ms at most",
+                self.count,
+                self.sum_s / self.count as f32 * 1e3,
+                self.max_s * 1e3
+            );
+            *self = Self { count: 0, sum_s: 0.0, max_s: 0.0, logged: Some(std::time::Instant::now()) };
+        }
     }
 }
 

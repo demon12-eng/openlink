@@ -1,6 +1,7 @@
 //! OpenXR-backed [`TrackingSource`]: head and controllers sampled **at** the given time (no
 //! prediction), plus controller input and haptics.
 
+use openlink_client::haptics::{Act, Buzz};
 use openlink_client::TrackingSource;
 use crate::play_space::{self, PlayOrigin};
 use openlink_protocol::{
@@ -134,11 +135,48 @@ pub struct XrTracking {
     pub last_hmd: Option<Motion>,
     /// Head samples OpenXR could not locate since the last log, and when that was.
     pub lost_hmd: (u32, Option<std::time::Instant>),
+    pub vibration: Vibration,
     /// For reading the headset battery through JNI.
     pub app: android_activity::AndroidApp,
 }
 
+/// The controllers' vibration, and what is logged about it.
+#[derive(Default)]
+pub struct Vibration {
+    hands: [Buzz; 2],
+    /// Since the last log: pulses from the game, vibrations started, calls that failed, the
+    /// slowest call; and the last pulse as the game sent it.
+    pulses: u32,
+    started: u32,
+    failed: u32,
+    slowest: Duration,
+    last: Option<HapticPulse>,
+    logged: Option<Instant>,
+}
+
 impl XrTracking {
+    fn vibrate(&mut self, hand: usize, act: Act) {
+        let path = self.actions.hands[hand];
+        let began = Instant::now();
+        let result = match act {
+            // The frequency is left to the headset, like Link does: it knows what its motors
+            // play best.
+            Act::Play { amplitude, duration } => self.actions.haptic.apply_feedback(
+                &self.session,
+                path,
+                &xr::HapticVibration::new()
+                    .amplitude(amplitude)
+                    .frequency(xr::FREQUENCY_UNSPECIFIED as f32)
+                    .duration(xr::Duration::from_nanos(duration.as_nanos() as i64)),
+            ),
+            Act::Stop => self.actions.haptic.stop_feedback(&self.session, path),
+        };
+        let v = &mut self.vibration;
+        v.slowest = v.slowest.max(began.elapsed());
+        v.started += matches!(act, Act::Play { .. }) as u32;
+        v.failed += result.is_err() as u32;
+    }
+
     /// `CLOCK_MONOTONIC` nanoseconds -> `XrTime`.
     fn xr_time(&self, ns: i64) -> xr::Time {
         let ts = libc::timespec { tv_sec: ns / 1_000_000_000, tv_nsec: ns % 1_000_000_000 };
@@ -306,10 +344,33 @@ impl TrackingSource for XrTracking {
     }
 
     fn haptics(&mut self, p: HapticPulse) {
-        let vibration = xr::HapticVibration::new()
-            .amplitude(p.amplitude.clamp(0.0, 1.0))
-            .frequency(p.frequency_hz)
-            .duration(xr::Duration::from_nanos(Duration::from_secs_f32(p.duration_s.max(0.0)).as_nanos() as i64));
-        let _ = self.actions.haptic.apply_feedback(&self.session, self.actions.hands[p.hand as usize], &vibration);
+        let hand = p.hand as usize;
+        self.vibration.pulses += 1;
+        self.vibration.last = Some(p);
+        if let Some(act) = self.vibration.hands[hand].pulse(&p, Instant::now()) {
+            self.vibrate(hand, act);
+        }
+    }
+
+    fn haptics_tick(&mut self) {
+        let now = Instant::now();
+        for hand in 0..2 {
+            if let Some(act) = self.vibration.hands[hand].tick(now) {
+                self.vibrate(hand, act);
+            }
+        }
+        let v = &mut self.vibration;
+        if v.pulses > 0 && v.logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            log::info!(
+                "vibration: {} pulses, {} started, {} failed, slowest call {:.1} ms; last pulse {:?}",
+                v.pulses,
+                v.started,
+                v.failed,
+                v.slowest.as_secs_f32() * 1e3,
+                v.last
+            );
+            (v.pulses, v.started, v.failed, v.slowest) = (0, 0, 0, Duration::ZERO);
+            v.logged = Some(now);
+        }
     }
 }
