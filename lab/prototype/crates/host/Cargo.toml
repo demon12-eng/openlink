@@ -1,0 +1,11 @@
+[package]
+name = "host"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "pipeline"
+path = "src/pipeline.rs"
+[dependencies]
+amf = { path = "../amf" }
+wire = { path = "../wire" }
+windows = { version = "0.62.2", features = ["Win32_Media", "Win32_Networking_WinSock"] }

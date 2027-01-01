@@ -1,0 +1,818 @@
+diff --git a/crates/openlink-server/src/config.rs b/crates/openlink-server/src/config.rs
+index c4eb5d9..bca1e3a 100644
+--- a/crates/openlink-server/src/config.rs
++++ b/crates/openlink-server/src/config.rs
+@@ -237,6 +237,15 @@ impl Settings {
+             .unwrap_or_default()
+     }
+ 
++    /// The codec to encode with while no headset has said what it decodes.
++    pub fn preferred_codec(&self) -> Codec {
++        let preference = match self.codec {
++            CodecPreference::Auto => None,
++            CodecPreference::Fixed(c) => Some(c),
++        };
++        crate::encoder::negotiate(crate::encoder::CODECS, crate::encoder::CODECS, preference).unwrap_or(Codec::H265)
++    }
++
+     /// The part of them the SteamVR driver carries out.
+     pub fn driver(&self) -> DriverSettings {
+         DriverSettings { prediction: self.prediction, motion_smoothing: self.motion_smoothing }
+diff --git a/crates/openlink-server/src/encoder.rs b/crates/openlink-server/src/encoder.rs
+index 8f00c8d..367a2be 100644
+--- a/crates/openlink-server/src/encoder.rs
++++ b/crates/openlink-server/src/encoder.rs
+@@ -1,13 +1,14 @@
+ //! Which codecs the server can encode, and the choice of one per session.
+ //!
+-//! The only encoder is Vulkan Video H.265 (`video/encode.rs`), on Linux and Windows alike, so
+-//! there is no backend to choose. AV1 and H.264 stay in the protocol and the codec setting so
+-//! that adding an encoder for them needs no wire or settings change.
++//! The only encoder is Vulkan Video (`video/encode.rs`), on Linux and Windows alike, so there is no
++//! backend to choose. H.265 looks better at the same bitrate and is the default; H.264 is decoded
++//! faster. AV1 stays in the protocol and the codec setting so that adding an encoder for it needs no
++//! wire or settings change.
+ 
+ use openlink_protocol::Codec;
+ 
+ /// Codecs the server can encode.
+-pub const CODECS: &[Codec] = &[Codec::H265];
++pub const CODECS: &[Codec] = &[Codec::H265, Codec::H264];
+ 
+ /// Pick the codec for a session: the preferred one if both sides support it, else the best one
+ /// both sides support. A settings file may still prefer a codec this build cannot encode.
+@@ -35,6 +36,7 @@ mod tests {
+     fn unsupported_preference_falls_back() {
+         let all = [Codec::H264, Codec::H265, Codec::Av1];
+         assert_eq!(negotiate(CODECS, &all, Some(Codec::Av1)), Some(Codec::H265));
+-        assert_eq!(negotiate(CODECS, &[Codec::H264], None), None);
++        assert_eq!(negotiate(CODECS, &[Codec::Av1], None), None);
++        assert_eq!(negotiate(CODECS, &all, None), Some(Codec::H265));
+     }
+ }
+diff --git a/crates/openlink-server/src/video/encode.rs b/crates/openlink-server/src/video/encode.rs
+index cc38039..00b016b 100644
+--- a/crates/openlink-server/src/video/encode.rs
++++ b/crates/openlink-server/src/video/encode.rs
+@@ -1,4 +1,8 @@
+-//! H.265 encode with Vulkan Video (`VK_KHR_video_encode_h265`).
++//! H.265 and H.264 encode with Vulkan Video (`VK_KHR_video_encode_h265`, `VK_KHR_video_encode_h264`).
++//!
++//! H.264 is there for the headset's sake: written without arithmetic coding (CAVLC), a Quest 3 decodes
++//! it in 4.0 instead of 7.3 ms (3072x1600, 200 Mbit/s at 120 Hz), as decoding time goes by the bits.
++//! It needs somewhat more bits for the same picture.
+ //!
+ //! Low-latency structure: one IDR, then P frames that each reference only the previous frame
+ //! (two DPB slots used alternately), no B frames, no reordering. Rate control is CBR when the
+@@ -10,7 +14,7 @@
+ //! the bitrate (measured: identical streams at 20 and 200 Mbit/s). That and the other
+ //! per-driver differences are in [`Quirks`].
+ //!
+-//! The implementation writes the slice NAL units; VPS/SPS/PPS come from
++//! The implementation writes the slice NAL units; the parameter sets come from
+ //! `vkGetEncodedVideoSessionParametersKHR` and are prepended to every IDR.
+ 
+ use super::import::color_range;
+@@ -18,6 +22,8 @@ use super::qp_map;
+ use super::vk::{check, Context, Result};
+ use ash::vk;
+ use ash::vk::native::*;
++use openlink_protocol::Codec;
++use std::ffi::c_void;
+ use std::time::{Duration, Instant};
+ 
+ const NO_REFERENCE_PICTURE: u8 = 0xFF;
+@@ -306,18 +312,43 @@ impl Pending {
+ }
+ 
+ /// Layer QP limits: both at `qp`, or none.
+-fn qp_limit_layer(qp: Option<i32>) -> vk::VideoEncodeH265RateControlLayerInfoKHR<'static> {
+-    let q = qp.unwrap_or(0);
+-    let qps = vk::VideoEncodeH265QpKHR { qp_i: q, qp_p: q, qp_b: q };
+-    vk::VideoEncodeH265RateControlLayerInfoKHR::default()
+-        .use_min_qp(qp.is_some())
+-        .min_qp(qps)
+-        .use_max_qp(qp.is_some())
+-        .max_qp(qps)
++#[derive(Clone, Copy)]
++struct QpLimits {
++    avc: bool,
++    qp: Option<i32>,
++    h265: vk::VideoEncodeH265RateControlLayerInfoKHR<'static>,
++    h264: vk::VideoEncodeH264RateControlLayerInfoKHR<'static>,
+ }
+ 
+-fn same_qp_limits(a: &vk::VideoEncodeH265RateControlLayerInfoKHR, b: &vk::VideoEncodeH265RateControlLayerInfoKHR) -> bool {
+-    a.use_min_qp == b.use_min_qp && a.use_max_qp == b.use_max_qp && a.min_qp.qp_p == b.min_qp.qp_p && a.max_qp.qp_p == b.max_qp.qp_p
++impl QpLimits {
++    fn new(avc: bool, qp: Option<i32>) -> Self {
++        let (on, q) = (qp.is_some(), qp.unwrap_or(0));
++        let h265 = vk::VideoEncodeH265QpKHR { qp_i: q, qp_p: q, qp_b: q };
++        let h264 = vk::VideoEncodeH264QpKHR { qp_i: q, qp_p: q, qp_b: q };
++        Self {
++            avc,
++            qp,
++            h265: vk::VideoEncodeH265RateControlLayerInfoKHR::default()
++                .use_min_qp(on)
++                .min_qp(h265)
++                .use_max_qp(on)
++                .max_qp(h265),
++            h264: vk::VideoEncodeH264RateControlLayerInfoKHR::default()
++                .use_min_qp(on)
++                .min_qp(h264)
++                .use_max_qp(on)
++                .max_qp(h264),
++        }
++    }
++
++    /// The codec's struct, to chain to a rate control layer. Valid while `self` stays in place.
++    fn chain(&self) -> *const c_void {
++        if self.avc {
++            (&raw const self.h264).cast()
++        } else {
++            (&raw const self.h265).cast()
++        }
++    }
+ }
+ 
+ /// Rate control from the outside: constant QP per frame, adjusted after each frame by how far
+@@ -391,6 +422,7 @@ const LOG2_MAX_POC_LSB_MINUS4: u8 = 12;
+ const MAX_GOP: u32 = 1 << 15;
+ 
+ pub struct EncoderConfig<'a> {
++    pub codec: Codec,
+     /// Picture size (what the decoder shows), before alignment.
+     pub width: u32,
+     pub height: u32,
+@@ -403,7 +435,7 @@ pub struct EncoderConfig<'a> {
+     pub qp_offset: Option<&'a dyn Fn(u32, u32) -> f32>,
+ }
+ 
+-/// What the implementation offers for H.265 quantization delta maps.
++/// What the implementation offers for quantization delta maps.
+ #[derive(Clone, Copy)]
+ struct QpCaps {
+     max_extent: vk::Extent2D,
+@@ -428,6 +460,8 @@ pub struct Layout {
+ }
+ 
+ struct Profile {
++    avc: bool,
++    h264: vk::VideoEncodeH264ProfileInfoKHR<'static>,
+     h265: vk::VideoEncodeH265ProfileInfoKHR<'static>,
+     usage: vk::VideoEncodeUsageInfoKHR<'static>,
+     info: vk::VideoProfileInfoKHR<'static>,
+@@ -435,8 +469,11 @@ struct Profile {
+ 
+ impl Profile {
+     /// Boxed so the `p_next` chain stays valid when moved.
+-    fn new(tuning: vk::VideoEncodeTuningModeKHR) -> Box<Self> {
++    fn new(codec: Codec, tuning: vk::VideoEncodeTuningModeKHR) -> Box<Self> {
++        let avc = codec == Codec::H264;
+         let mut p = Box::new(Self {
++            avc,
++            h264: vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(h264_profile()),
+             h265: vk::VideoEncodeH265ProfileInfoKHR::default()
+                 .std_profile_idc(StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN),
+             usage: vk::VideoEncodeUsageInfoKHR::default()
+@@ -444,16 +481,24 @@ impl Profile {
+                 .video_content_hints(vk::VideoEncodeContentFlagsKHR::RENDERED)
+                 .tuning_mode(tuning),
+             info: vk::VideoProfileInfoKHR::default()
+-                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::ENCODE_H265)
++                .video_codec_operation(if avc {
++                    vk::VideoCodecOperationFlagsKHR::ENCODE_H264
++                } else {
++                    vk::VideoCodecOperationFlagsKHR::ENCODE_H265
++                })
+                 .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+                 .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
+                 .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
+         });
+-        p.usage.p_next = (&raw const p.h265).cast();
++        p.usage.p_next = if avc { (&raw const p.h264).cast() } else { (&raw const p.h265).cast() };
+         p.info.p_next = (&raw const p.usage).cast();
+         p
+     }
+ 
++    fn name(&self) -> &'static str {
++        if self.avc { "H.264" } else { "H.265" }
++    }
++
+     fn list(&self) -> vk::VideoProfileListInfoKHR<'_> {
+         vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(&self.info))
+     }
+@@ -462,29 +507,41 @@ impl Profile {
+ struct Caps {
+     video: vk::VideoCapabilitiesKHR<'static>,
+     encode: vk::VideoEncodeCapabilitiesKHR<'static>,
++    /// Empty for H.264.
+     h265: vk::VideoEncodeH265CapabilitiesKHR<'static>,
++    /// The codec's own: `VkVideoEncodeH26xCapabilitiesKHR`.
++    max_level: u32,
++    min_qp: i32,
++    max_qp: i32,
+     qp_map: Option<QpCaps>,
+ }
+ 
++/// Baseline: what it leaves out (arithmetic coding, B frames) is what we do without.
++fn h264_profile() -> StdVideoH264ProfileIdc {
++    StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE
++}
++
+ fn query_caps(ctx: &Context, profile: &Profile) -> Result<Caps> {
+-    let mut h265q = qp_map::H265Capabilities {
+-        s_type: qp_map::ST_H265_CAPABILITIES,
++    let mut codec_q = qp_map::CodecCapabilities {
++        s_type: if profile.avc { qp_map::ST_H264_CAPABILITIES } else { qp_map::ST_H265_CAPABILITIES },
+         p_next: std::ptr::null_mut(),
+         min_qp_delta: 0,
+         max_qp_delta: 0,
+     };
+     let mut qcaps = qp_map::Capabilities {
+         s_type: qp_map::ST_CAPABILITIES,
+-        p_next: (&raw mut h265q).cast(),
++        p_next: (&raw mut codec_q).cast(),
+         max_extent: vk::Extent2D::default(),
+     };
++    let mut h264 = vk::VideoEncodeH264CapabilitiesKHR::default();
+     let mut h265 = vk::VideoEncodeH265CapabilitiesKHR::default();
+     let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
+     let mut video = vk::VideoCapabilitiesKHR::default();
+     if ctx.quantization_map {
++        h264.p_next = (&raw mut qcaps).cast();
+         h265.p_next = (&raw mut qcaps).cast();
+     }
+-    encode.p_next = (&raw mut h265).cast();
++    encode.p_next = if profile.avc { (&raw mut h264).cast() } else { (&raw mut h265).cast() };
+     video.p_next = (&raw mut encode).cast();
+     // SAFETY: valid physical device, profile and output chain (the quantization map structs
+     // only when the extension is enabled).
+@@ -497,10 +554,15 @@ fn query_caps(ctx: &Context, profile: &Profile) -> Result<Caps> {
+     h265.p_next = std::ptr::null_mut();
+     let qp_map = (ctx.quantization_map && encode.flags.contains(qp_map::CAPABILITY_DELTA_MAP)).then_some(QpCaps {
+         max_extent: qcaps.max_extent,
+-        min_delta: h265q.min_qp_delta,
+-        max_delta: h265q.max_qp_delta,
++        min_delta: codec_q.min_qp_delta,
++        max_delta: codec_q.max_qp_delta,
+     });
+-    Ok(Caps { video, encode, h265, qp_map })
++    let (max_level, min_qp, max_qp) = if profile.avc {
++        (h264.max_level_idc, h264.min_qp, h264.max_qp)
++    } else {
++        (h265.max_level_idc, h265.min_qp, h265.max_qp)
++    };
++    Ok(Caps { video, encode, h265, max_level: max_level as u32, min_qp, max_qp, qp_map })
+ }
+ 
+ /// A delta map format for `ctb`-sized coding tree blocks that can be written from the host
+@@ -529,7 +591,7 @@ fn qp_map_format(
+             .iter_mut()
+             .map(|h| qp_map::FormatProperties {
+                 s_type: qp_map::ST_FORMAT_PROPERTIES,
+-                p_next: (h as *mut qp_map::H265FormatProperties).cast(),
++                p_next: if profile.avc { std::ptr::null_mut() } else { (h as *mut qp_map::H265FormatProperties).cast() },
+                 texel_size: vk::Extent2D::default(),
+             })
+             .collect();
+@@ -541,12 +603,12 @@ fn qp_map_format(
+         let found: Vec<_> = (0..n as usize)
+             .map(|i| (props[i].format, texel[i].texel_size, props[i].image_tiling, props[i].image_usage_flags, h265[i].compatible_ctb_sizes))
+             .collect();
+-        log::info!("H.265 quantization delta map formats (format, texel, tiling, usage, CTBs): {found:?}");
++        log::info!("{} quantization delta map formats (format, texel, tiling, usage, CTBs): {found:?}", profile.name());
+         Ok(found
+             .into_iter()
+             .filter(|&(format, t, tiling, usage, ctbs)| {
+                 tiling == vk::ImageTiling::LINEAR &&
+-                ctbs.contains(ctb)
++                (profile.avc || ctbs.contains(ctb))
+                     && t.width == t.height
+                     && t.width.is_power_of_two()
+                     && usage.contains(qp_map::USAGE_DELTA_MAP)
+@@ -557,9 +619,12 @@ fn qp_map_format(
+     }
+ }
+ 
+-/// Largest picture the H.265 encoder takes.
+-pub fn max_extent(ctx: &Context) -> Result<vk::Extent2D> {
+-    Ok(query_caps(ctx, &Profile::new(Quirks::for_device(ctx).tuning))?.video.max_coded_extent)
++/// Largest picture the encoder takes.
++pub fn max_extent(ctx: &Context, codec: Codec) -> Result<vk::Extent2D> {
++    if codec == Codec::H264 && !ctx.h264 {
++        return Err(format!("{} has no H.264 encoder", ctx.name));
++    }
++    Ok(query_caps(ctx, &Profile::new(codec, Quirks::for_device(ctx).tuning))?.video.max_coded_extent)
+ }
+ 
+ /// One encode feedback query result: the flags the pool was created with, then the status.
+@@ -611,8 +676,9 @@ pub struct Encoder {
+     fps: f32,
+     /// The QP limits in effect (none unless [`SoftRateControl`] sets them), chained to
+     /// `rc_layer`.
+-    rc_layer_h265: vk::VideoEncodeH265RateControlLayerInfoKHR<'static>,
++    qp_limits: QpLimits,
+     rc_h265: vk::VideoEncodeH265RateControlInfoKHR<'static>,
++    rc_h264: vk::VideoEncodeH264RateControlInfoKHR<'static>,
+     vbv_ms: u32,
+     constant_qp: i32,
+     /// `VkVideoEncodeQualityLevelInfoKHR` level ([`Quirks::quality_level`]); 0 is the default.
+@@ -622,6 +688,8 @@ pub struct Encoder {
+     pub layout: Layout,
+     /// Frames since the last IDR.
+     frame_in_gop: u32,
++    /// IDRs so far: H.264 wants two in a row told apart.
++    idrs: u16,
+     idr_requested: bool,
+     dpb_initialised: bool,
+     quirks: Quirks,
+@@ -633,14 +701,21 @@ unsafe impl Send for Encoder {}
+ impl Encoder {
+     pub fn new(ctx: &Context, cfg: &EncoderConfig) -> Result<Self> {
+         let quirks = Quirks::for_device(ctx);
+-        log::debug!("H.265 encoder: {quirks:?}");
+-        let profile = Profile::new(quirks.tuning);
++        let avc = cfg.codec == Codec::H264;
++        if avc && !ctx.h264 {
++            return Err(format!("{} has no H.264 encoder", ctx.name));
++        }
++        let profile = Profile::new(cfg.codec, quirks.tuning);
++        let name = profile.name();
++        log::debug!("{name} encoder: {quirks:?}");
+         let caps = query_caps(ctx, &profile)?;
+         let granularity = caps.video.picture_access_granularity;
+-        let coded_width = align(align(cfg.width, 8), granularity.width.max(caps.encode.encode_input_picture_granularity.width));
+-        let coded_height = align(align(cfg.height, 8), granularity.height.max(caps.encode.encode_input_picture_granularity.height));
++        // H.265's smallest coding block, H.264's macroblock.
++        let block = if avc { 16 } else { 8 };
++        let coded_width = align(align(cfg.width, block), granularity.width.max(caps.encode.encode_input_picture_granularity.width));
++        let coded_height = align(align(cfg.height, block), granularity.height.max(caps.encode.encode_input_picture_granularity.height));
+         log::info!(
+-            "H.265 encode caps: coded {}x{}..{}x{}, granularity {}x{}, {} DPB slots, rate control {:?}, max level {}, ctb {:?}, qp {}..{}, {} quality levels",
++            "{name} encode caps: coded {}x{}..{}x{}, granularity {}x{}, {} DPB slots, rate control {:?}, max level {}, ctb {:?}, qp {}..{}, {} quality levels",
+             caps.video.min_coded_extent.width,
+             caps.video.min_coded_extent.height,
+             caps.video.max_coded_extent.width,
+@@ -649,10 +724,10 @@ impl Encoder {
+             granularity.height,
+             caps.video.max_dpb_slots,
+             caps.encode.rate_control_modes,
+-            caps.h265.max_level_idc,
++            caps.max_level,
+             caps.h265.ctb_sizes,
+-            caps.h265.min_qp,
+-            caps.h265.max_qp,
++            caps.min_qp,
++            caps.max_qp,
+             caps.encode.max_quality_levels,
+         );
+         if coded_width > caps.video.max_coded_extent.width || coded_height > caps.video.max_coded_extent.height {
+@@ -685,12 +760,12 @@ impl Encoder {
+         let qp_plan = match (cfg.qp_offset, caps.qp_map) {
+             (None, _) => None,
+             (Some(_), None) => {
+-                log::info!("H.265 encoder: no quantization delta maps here; encoding at uniform quality");
++                log::info!("{name} encoder: no quantization delta maps here; encoding at uniform quality");
+                 None
+             }
+             (Some(offset), Some(qcaps)) => match qp_map_format(ctx, &profile, ctb_flag)? {
+                 None => {
+-                    log::info!("H.265 encoder: no usable quantization delta map format; encoding at uniform quality");
++                    log::info!("{name} encoder: no usable quantization delta map format; encoding at uniform quality");
+                     None
+                 }
+                 Some((format, texel)) => {
+@@ -699,7 +774,7 @@ impl Encoder {
+                         height: coded_height.div_ceil(texel.height),
+                     };
+                     if extent.width > qcaps.max_extent.width || extent.height > qcaps.max_extent.height {
+-                        log::info!("H.265 encoder: delta map {extent:?} over the maximum {:?}; uniform quality", qcaps.max_extent);
++                        log::info!("{name} encoder: delta map {extent:?} over the maximum {:?}; uniform quality", qcaps.max_extent);
+                         None
+                     } else {
+                         let deltas: Vec<i32> = (0..extent.height)
+@@ -711,7 +786,7 @@ impl Encoder {
+                             })
+                             .collect();
+                         log::info!(
+-                            "H.265 encoder: quantization delta map {}x{} of {}x{} px ({format:?}), QP offsets {}..{} (allowed {}..{})",
++                            "{name} encoder: quantization delta map {}x{} of {}x{} px ({format:?}), QP offsets {}..{} (allowed {}..{})",
+                             extent.width,
+                             extent.height,
+                             texel.width,
+@@ -765,7 +840,7 @@ impl Encoder {
+         let mut ptl = StdVideoH265ProfileTierLevel {
+             flags: unsafe { std::mem::zeroed() },
+             general_profile_idc: StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
+-            general_level_idc: caps.h265.max_level_idc,
++            general_level_idc: caps.max_level as StdVideoH265LevelIdc,
+         };
+         ptl.flags.set_general_progressive_source_flag(1);
+         ptl.flags.set_general_frame_only_constraint_flag(1);
+@@ -846,14 +921,59 @@ impl Encoder {
+         }
+         let quality_level = quirks.quality_level.min(caps.encode.max_quality_levels.saturating_sub(1));
+         let mut quality_info = vk::VideoEncodeQualityLevelInfoKHR::default().quality_level(quality_level);
++        // The same for H.264.
++        let mut vui: StdVideoH264SequenceParameterSetVui = unsafe { std::mem::zeroed() };
++        vui.flags.set_video_signal_type_present_flag(1);
++        vui.flags.set_color_description_present_flag(1);
++        vui.video_format = 5;
++        vui.colour_primaries = 1;
++        vui.transfer_characteristics = 1;
++        vui.matrix_coefficients = 1;
++        // Says that no picture has to be held back: a decoder may otherwise keep some.
++        vui.flags.set_bitstream_restriction_flag(1);
++        vui.max_num_reorder_frames = 0;
++        vui.max_dec_frame_buffering = 1;
++        let mut sps: StdVideoH264SequenceParameterSet = unsafe { std::mem::zeroed() };
++        sps.flags.set_constraint_set1_flag(1); // decodable as main profile too
++        sps.flags.set_direct_8x8_inference_flag(1);
++        sps.flags.set_frame_mbs_only_flag(1);
++        sps.flags.set_vui_parameters_present_flag(1);
++        sps.profile_idc = h264_profile();
++        sps.level_idc = caps.max_level as StdVideoH264LevelIdc;
++        sps.chroma_format_idc = StdVideoH264ChromaFormatIdc_STD_VIDEO_H264_CHROMA_FORMAT_IDC_420;
++        // 16 bits, as for the POC above; the POC itself follows from the frame number.
++        sps.log2_max_frame_num_minus4 = LOG2_MAX_POC_LSB_MINUS4;
++        sps.pic_order_cnt_type = StdVideoH264PocType_STD_VIDEO_H264_POC_TYPE_2;
++        sps.max_num_ref_frames = 1;
++        sps.pic_width_in_mbs_minus1 = coded_width / 16 - 1;
++        sps.pic_height_in_map_units_minus1 = coded_height / 16 - 1;
++        if coded_width != cfg.width || coded_height != cfg.height {
++            sps.flags.set_frame_cropping_flag(1);
++            sps.frame_crop_right_offset = (coded_width - cfg.width) / 2;
++            sps.frame_crop_bottom_offset = (coded_height - cfg.height) / 2;
++        }
++        sps.pSequenceParameterSetVui = &vui;
++        // All zero: CAVLC, one reference, no weighting.
++        let mut pps: StdVideoH264PictureParameterSet = unsafe { std::mem::zeroed() };
++        pps.flags.set_deblocking_filter_control_present_flag(1);
++        let (spss, ppss) = ([sps], [pps]);
++        let add = vk::VideoEncodeH264SessionParametersAddInfoKHR::default().std_sp_ss(&spss).std_pp_ss(&ppss);
++        let mut h264_params = vk::VideoEncodeH264SessionParametersCreateInfoKHR::default()
++            .max_std_sps_count(1)
++            .max_std_pps_count(1)
++            .parameters_add_info(&add);
++        if qp_plan.is_some() {
++            h264_params.p_next = (&raw const qp_params).cast();
++        }
+         let params_info = vk::VideoSessionParametersCreateInfoKHR::default()
+             .video_session(session)
+             .flags(if qp_plan.is_some() {
+                 qp_map::PARAMETERS_MAP_COMPATIBLE
+             } else {
+                 vk::VideoSessionParametersCreateFlagsKHR::empty()
+-            })
+-            .push_next(&mut h265_params);
++            });
++        let params_info =
++            if avc { params_info.push_next(&mut h264_params) } else { params_info.push_next(&mut h265_params) };
+         // Parameters must be made for the quality level the session runs at.
+         let params_info = if quality_level != 0 { params_info.push_next(&mut quality_info) } else { params_info };
+         let mut params = vk::VideoSessionParametersKHR::null();
+@@ -866,7 +986,7 @@ impl Encoder {
+         undo.push(move |c| unsafe {
+             (c.video_queue.destroy_video_session_parameters_khr)(c.device.handle(), params, std::ptr::null())
+         });
+-        let headers = encoded_headers(ctx, params)?;
++        let headers = encoded_headers(ctx, params, avc)?;
+ 
+         // Images and buffers.
+         let families = [ctx.compute_family, ctx.encode_family];
+@@ -1022,9 +1142,19 @@ impl Encoder {
+             .idr_period(0)
+             .consecutive_b_frame_count(0)
+             .sub_layer_count(1);
++        let rc_h264 = vk::VideoEncodeH264RateControlInfoKHR::default()
++            .flags(if quirks.reference_pattern_flat {
++                vk::VideoEncodeH264RateControlFlagsKHR::REFERENCE_PATTERN_FLAT
++            } else {
++                vk::VideoEncodeH264RateControlFlagsKHR::empty()
++            })
++            .gop_frame_count(0)
++            .idr_period(0)
++            .consecutive_b_frame_count(0)
++            .temporal_layer_count(1);
+         let vbv_ms = ((1500.0 / cfg.fps).ceil() as u32).max(1);
+         log::info!(
+-            "H.265 encoder: {}x{} (coded {coded_width}x{coded_height}) @ {} fps, {:.0} Mbit/s, rate control {}, VBV {vbv_ms} ms",
++            "{name} encoder: {}x{} (coded {coded_width}x{coded_height}) @ {} fps, {:.0} Mbit/s, rate control {}, VBV {vbv_ms} ms",
+             cfg.width,
+             cfg.height,
+             cfg.fps,
+@@ -1063,16 +1193,18 @@ impl Encoder {
+             next_bitrate: None,
+             max_bitrate: caps.encode.max_bitrate.max(1),
+             fps: cfg.fps,
+-            rc_layer_h265: qp_limit_layer(None),
++            qp_limits: QpLimits::new(avc, None),
+             rc_h265,
++            rc_h264,
+             vbv_ms,
+-            constant_qp: 26.clamp(caps.h265.min_qp, caps.h265.max_qp),
++            constant_qp: 26.clamp(caps.min_qp, caps.max_qp),
+             quality_level,
+             soft_rc: quirks
+                 .software_rate_control
+-                .then(|| SoftRateControl::new(bitrate, cfg.fps, vbv_ms, caps.h265.min_qp, caps.h265.max_qp)),
++                .then(|| SoftRateControl::new(bitrate, cfg.fps, vbv_ms, caps.min_qp, caps.max_qp)),
+             layout: Layout { coded_width, coded_height },
+             frame_in_gop: 0,
++            idrs: 0,
+             idr_requested: true,
+             dpb_initialised: false,
+             quirks,
+@@ -1120,7 +1252,7 @@ impl Encoder {
+     }
+ 
+     /// The rate control state for `layers`. Each layer must have its
+-    /// `VkVideoEncodeH265RateControlLayerInfoKHR` chained even when it sets no QP limits (the
++    /// codec struct ([`QpLimits`]) chained even when it sets no QP limits (the
+     /// spec makes it optional): without it NVIDIA's driver fails CBR and VBR with
+     /// `VK_ERROR_INITIALIZATION_FAILED` at `vkEndCommandBuffer`.
+     fn rate_control_info<'a>(
+@@ -1133,7 +1265,7 @@ impl Encoder {
+         {
+             rc = rc.layers(layers).virtual_buffer_size_in_ms(self.vbv_ms).initial_virtual_buffer_size_in_ms(self.vbv_ms);
+         }
+-        rc.p_next = (&raw const self.rc_h265).cast();
++        rc.p_next = if self.profile.avc { (&raw const self.rc_h264).cast() } else { (&raw const self.rc_h265).cast() };
+         rc
+     }
+ 
+@@ -1142,7 +1274,7 @@ impl Encoder {
+         let d = &ctx.device;
+         let vq = &ctx.video_queue;
+         let mut layer = self.rc_layer;
+-        layer.p_next = (&raw const self.rc_layer_h265).cast();
++        layer.p_next = self.qp_limits.chain();
+         let layers = [layer];
+         let rc = self.rate_control_info(&layers);
+         let begin = vk::VideoBeginCodingInfoKHR::default()
+@@ -1180,7 +1312,9 @@ impl Encoder {
+         let idr = std::mem::take(&mut self.idr_requested) || self.frame_in_gop == 0 || self.frame_in_gop >= MAX_GOP;
+         if idr {
+             self.frame_in_gop = 0;
++            self.idrs = self.idrs.wrapping_add(1);
+         }
++        let avc = self.profile.avc;
+         let n = self.frame_in_gop;
+         let setup_slot = (n % 2) as usize;
+         let ref_slot = 1 - setup_slot;
+@@ -1214,9 +1348,27 @@ impl Encoder {
+         let mut setup_slot_info = vk::VideoReferenceSlotInfoKHR::default()
+             .slot_index(setup_slot as i32)
+             .picture_resource(&setup_pic);
+-        setup_slot_info.p_next = (&raw const setup_dpb).cast();
++        let ref_info = |primary_pic_type, n: u32| {
++            let mut info: StdVideoEncodeH264ReferenceInfo = unsafe { std::mem::zeroed() };
++            info.primary_pic_type = primary_pic_type;
++            info.FrameNum = n;
++            info.PicOrderCnt = 2 * n as i32;
++            info
++        };
++        let h264_type = |idr| {
++            if idr {
++                StdVideoH264PictureType_STD_VIDEO_H264_PICTURE_TYPE_IDR
++            } else {
++                StdVideoH264PictureType_STD_VIDEO_H264_PICTURE_TYPE_P
++            }
++        };
++        let setup_std = ref_info(h264_type(idr), n);
++        let ref_std = ref_info(h264_type(n == 1), n.saturating_sub(1));
++        let setup_h264 = vk::VideoEncodeH264DpbSlotInfoKHR::default().std_reference_info(&setup_std);
++        let ref_h264 = vk::VideoEncodeH264DpbSlotInfoKHR::default().std_reference_info(&ref_std);
++        setup_slot_info.p_next = if avc { (&raw const setup_h264).cast() } else { (&raw const setup_dpb).cast() };
+         let mut ref_slot_info = vk::VideoReferenceSlotInfoKHR::default().slot_index(ref_slot as i32).picture_resource(&ref_pic);
+-        ref_slot_info.p_next = (&raw const ref_dpb).cast();
++        ref_slot_info.p_next = if avc { (&raw const ref_h264).cast() } else { (&raw const ref_dpb).cast() };
+         // In vkCmdBeginVideoCoding the slot being (re)written is listed with index -1.
+         let mut begin_setup = setup_slot_info;
+         begin_setup.slot_index = -1;
+@@ -1262,10 +1414,39 @@ impl Encoder {
+             .nalu_slice_segment_entries(&nalus)
+             .std_picture_info(&std_pic);
+ 
++        let mut lists: StdVideoEncodeH264ReferenceListsInfo = unsafe { std::mem::zeroed() };
++        lists.RefPicList0 = [NO_REFERENCE_PICTURE; 32];
++        lists.RefPicList1 = [NO_REFERENCE_PICTURE; 32];
++        if !idr {
++            lists.RefPicList0[0] = ref_slot as u8;
++        }
++        let mut std_pic: StdVideoEncodeH264PictureInfo = unsafe { std::mem::zeroed() };
++        std_pic.flags.set_IdrPicFlag(idr as u32);
++        std_pic.flags.set_is_reference(1);
++        std_pic.idr_pic_id = self.idrs;
++        std_pic.primary_pic_type = h264_type(idr);
++        std_pic.frame_num = n;
++        std_pic.PicOrderCnt = 2 * n as i32;
++        std_pic.pRefLists = &lists;
++        let mut slice: StdVideoEncodeH264SliceHeader = unsafe { std::mem::zeroed() };
++        slice.slice_type = if idr {
++            StdVideoH264SliceType_STD_VIDEO_H264_SLICE_TYPE_I
++        } else {
++            StdVideoH264SliceType_STD_VIDEO_H264_SLICE_TYPE_P
++        };
++        let mut nalu = vk::VideoEncodeH264NaluSliceInfoKHR::default().std_slice_header(&slice);
++        if self.rc_mode == vk::VideoEncodeRateControlModeFlagsKHR::DISABLED {
++            nalu.constant_qp = self.soft_rc.as_ref().map_or(self.constant_qp, |rc| rc.qp(idr));
++        }
++        let nalus = [nalu];
++        let h264_pic =
++            vk::VideoEncodeH264PictureInfoKHR::default().nalu_slice_entries(&nalus).std_picture_info(&std_pic);
++        let codec_pic: *const c_void = if avc { (&raw const h264_pic).cast() } else { (&raw const h265_pic).cast() };
++
+         let ref_slots = [ref_slot_info];
+         let qp_info = qp_map::EncodeInfo {
+             s_type: qp_map::ST_ENCODE_INFO,
+-            p_next: (&raw const h265_pic).cast(),
++            p_next: codec_pic,
+             quantization_map: self.qp_map.as_ref().map_or(vk::ImageView::null(), |m| m.view),
+             extent: self.qp_map.as_ref().map_or_else(vk::Extent2D::default, |m| m.extent),
+         };
+@@ -1278,7 +1459,7 @@ impl Encoder {
+         if !idr {
+             encode_info = encode_info.reference_slots(&ref_slots);
+         }
+-        encode_info.p_next = (&raw const h265_pic).cast();
++        encode_info.p_next = codec_pic;
+         if self.qp_map.is_some() {
+             encode_info = encode_info.flags(qp_map::ENCODE_WITH_DELTA_MAP);
+             encode_info.p_next = (&raw const qp_info).cast();
+@@ -1288,7 +1469,7 @@ impl Encoder {
+         // `rc` is the rate control state in effect (what `begin` must state), `rc_next` this
+         // frame's; a change is applied with a control command inside the coding scope.
+         let qp_limits = self.soft_rc.as_ref().filter(|_| self.rc_mode != vk::VideoEncodeRateControlModeFlagsKHR::DISABLED);
+-        let next_h265 = qp_limits.map_or(self.rc_layer_h265, |rc| qp_limit_layer(Some(rc.qp(idr))));
++        let next_limits = qp_limits.map_or(self.qp_limits, |rc| QpLimits::new(avc, Some(rc.qp(idr))));
+         let (mut layer, mut layer_next) = (self.rc_layer, self.rc_layer);
+         // A new bitrate (adaptive bitrate) goes in with this frame's rate control command.
+         // Without the implementation's rate control (`DISABLED`, `DEFAULT`) only
+@@ -1310,8 +1491,8 @@ impl Encoder {
+         }
+         let new_bitrate = new_bitrate.filter(|_| implementation_rc);
+         // Chained even without QP limits: see `rate_control_info`.
+-        layer.p_next = (&raw const self.rc_layer_h265).cast();
+-        layer_next.p_next = (&raw const next_h265).cast();
++        layer.p_next = self.qp_limits.chain();
++        layer_next.p_next = next_limits.chain();
+         let (layers, layers_next) = ([layer], [layer_next]);
+         let rc = self.rate_control_info(&layers);
+         let rc_next = self.rate_control_info(&layers_next);
+@@ -1327,7 +1508,7 @@ impl Encoder {
+         }
+         let control_flags = if reset_here {
+             vk::VideoCodingControlFlagsKHR::RESET | vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+-        } else if new_bitrate.is_some() || (qp_limits.is_some() && !same_qp_limits(&next_h265, &self.rc_layer_h265)) {
++        } else if new_bitrate.is_some() || (qp_limits.is_some() && next_limits.qp != self.qp_limits.qp) {
+             vk::VideoCodingControlFlagsKHR::ENCODE_RATE_CONTROL
+         } else {
+             vk::VideoCodingControlFlagsKHR::empty()
+@@ -1410,7 +1591,7 @@ impl Encoder {
+             if !control_flags.is_empty() {
+                 (vq.cmd_control_video_coding_khr)(self.cmd, &control);
+             }
+-            self.rc_layer_h265 = next_h265;
++            self.qp_limits = next_limits;
+             if let Some(b) = new_bitrate {
+                 self.rc_layer.average_bitrate = b;
+                 self.rc_layer.max_bitrate = b;
+@@ -1660,14 +1841,14 @@ fn bind_session_memory(ctx: &Context, session: vk::VideoSessionKHR) -> Result<Ve
+     }
+ }
+ 
+-fn encoded_headers(ctx: &Context, params: vk::VideoSessionParametersKHR) -> Result<Vec<u8>> {
++fn encoded_headers(ctx: &Context, params: vk::VideoSessionParametersKHR, avc: bool) -> Result<Vec<u8>> {
++    let mut h264 = vk::VideoEncodeH264SessionParametersGetInfoKHR::default().write_std_sps(true).write_std_pps(true);
+     let mut h265 = vk::VideoEncodeH265SessionParametersGetInfoKHR::default()
+         .write_std_vps(true)
+         .write_std_sps(true)
+         .write_std_pps(true);
+-    let info = vk::VideoEncodeSessionParametersGetInfoKHR::default()
+-        .video_session_parameters(params)
+-        .push_next(&mut h265);
++    let info = vk::VideoEncodeSessionParametersGetInfoKHR::default().video_session_parameters(params);
++    let info = if avc { info.push_next(&mut h264) } else { info.push_next(&mut h265) };
+     let f = &ctx.video_encode.get_encoded_video_session_parameters_khr;
+     let mut size = 0usize;
+     // SAFETY: two-call query with valid pointers.
+diff --git a/crates/openlink-server/src/video/qp_map.rs b/crates/openlink-server/src/video/qp_map.rs
+index b8e7def..312ba40 100644
+--- a/crates/openlink-server/src/video/qp_map.rs
++++ b/crates/openlink-server/src/video/qp_map.rs
+@@ -13,6 +13,7 @@ const fn st(offset: i32) -> vk::StructureType {
+ pub const ST_CAPABILITIES: vk::StructureType = st(0);
+ pub const ST_FORMAT_PROPERTIES: vk::StructureType = st(1);
+ pub const ST_ENCODE_INFO: vk::StructureType = st(2);
++pub const ST_H264_CAPABILITIES: vk::StructureType = st(3);
+ pub const ST_H265_CAPABILITIES: vk::StructureType = st(4);
+ pub const ST_SESSION_PARAMETERS: vk::StructureType = st(5);
+ pub const ST_H265_FORMAT_PROPERTIES: vk::StructureType = st(6);
+@@ -42,9 +43,9 @@ pub struct Capabilities {
+     pub max_extent: vk::Extent2D,
+ }
+ 
+-/// `VkVideoEncodeH265QuantizationMapCapabilitiesKHR`
++/// `VkVideoEncodeH265QuantizationMapCapabilitiesKHR`, and the H.264 one, which has the same fields.
+ #[repr(C)]
+-pub struct H265Capabilities {
++pub struct CodecCapabilities {
+     pub s_type: vk::StructureType,
+     pub p_next: *mut c_void,
+     pub min_qp_delta: i32,
+@@ -94,7 +95,7 @@ mod tests {
+         // 64-bit: sType 4 + pad 4 + pNext 8 = 16 bytes of header.
+         assert_eq!(offset_of!(Features, video_encode_quantization_map), 16);
+         assert_eq!(size_of::<Capabilities>(), 24);
+-        assert_eq!(size_of::<H265Capabilities>(), 24);
++        assert_eq!(size_of::<CodecCapabilities>(), 24);
+         assert_eq!(size_of::<FormatProperties>(), 24);
+         assert_eq!(size_of::<H265FormatProperties>(), 24);
+         assert_eq!(size_of::<SessionParameters>(), 24);
+diff --git a/crates/openlink-server/src/video/vk.rs b/crates/openlink-server/src/video/vk.rs
+index 8179dfc..e07a897 100644
+--- a/crates/openlink-server/src/video/vk.rs
++++ b/crates/openlink-server/src/video/vk.rs
+@@ -43,6 +43,8 @@ pub struct Context {
+     /// `VK_KHR_video_encode_quantization_map` is enabled: the encoder can lower the quality of
+     /// chosen regions (the edges of a foveated picture). Optional.
+     pub quantization_map: bool,
++    /// `VK_KHR_video_encode_h264` is enabled and the encode queue takes H.264. Optional.
++    pub h264: bool,
+     /// Set when a GPU wait timed out or the device was lost. Nothing may wait on the
+     /// device after that (it could block forever): its objects are leaked instead.
+     lost: std::cell::Cell<bool>,
+@@ -209,11 +211,12 @@ impl Context {
+                     props.vendor_id,
+                     qp_features.video_encode_quantization_map == vk::TRUE,
+                     global_priority,
++                    has(ash::khr::video_encode_h264::NAME),
+                 ));
+                 break;
+             }
+         }
+-        let (pdev, name, vendor_id, quantization_map, global_priority) = chosen.ok_or_else(|| {
++        let (pdev, name, vendor_id, quantization_map, global_priority, h264) = chosen.ok_or_else(|| {
+             if render_node == 0 {
+                 format!("no Vulkan device has {DEVICE_EXTENSIONS:?}")
+             } else {
+@@ -245,6 +248,10 @@ impl Context {
+                     && v.video_codec_operations.contains(vk::VideoCodecOperationFlagsKHR::ENCODE_H265)
+             })
+             .ok_or("no H.265 encode queue")? as u32;
++        let h264 = h264
++            && video_props[encode_family as usize]
++                .video_codec_operations
++                .contains(vk::VideoCodecOperationFlagsKHR::ENCODE_H264);
+ 
+         // High global priority where the driver grants it: the GPU then runs our convert and
+         // encode ahead of the game's rendering instead of after it, the way the compositor's
+@@ -252,17 +259,17 @@ impl Context {
+         // (a 2 ms convert took 14 to 37 ms at 144 Hz). Drivers may refuse it to processes
+         // without the right privileges (`ERROR_NOT_PERMITTED`): then normal priority.
+         let device = match global_priority {
+-            Some(ext) => match Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, Some(ext)) {
++            Some(ext) => match Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, h264, Some(ext)) {
+                 Ok(d) => {
+                     log::info!("video: GPU queues at high priority");
+                     Ok(d)
+                 }
+                 Err(e) => {
+                     log::info!("video: GPU queues at normal priority (high refused: {e:?})");
+-                    Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, None)
++                    Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, h264, None)
+                 }
+             },
+-            None => Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, None),
++            None => Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, h264, None),
+         };
+         let device = check(device, "vkCreateDevice")?;
+         // SAFETY: families/indices requested above.
+@@ -334,6 +341,7 @@ impl Context {
+             name,
+             vendor_id,
+             quantization_map,
++            h264,
+         })
+     }
+ 
+@@ -417,6 +425,7 @@ impl Context {
+         compute_family: u32,
+         encode_family: u32,
+         quantization_map: bool,
++        h264: bool,
+         global_priority: Option<&CStr>,
+     ) -> std::result::Result<ash::Device, vk::Result> {
+         let prio = [1.0];
+@@ -430,6 +439,9 @@ impl Context {
+             vk::DeviceQueueCreateInfo::default().queue_family_index(encode_family).queue_priorities(&prio),
+         ];
+         let mut ext_ptrs: Vec<_> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
++        if h264 {
++            ext_ptrs.push(ash::khr::video_encode_h264::NAME.as_ptr());
++        }
+         if let Some(ext) = global_priority {
+             ext_ptrs.push(ext.as_ptr());
+             let [compute, encode] = queues;

@@ -1,0 +1,5 @@
+[package]
+name = "wire"
+version = "0.1.0"
+edition = "2021"
+description = "Frame framing and reassembly shared by the PC host and the headset client"

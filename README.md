@@ -1,5 +1,12 @@
 # OpenLink
 
+> **This is a modified fork** of [RyleeeeeUwU/openlink](https://github.com/RyleeeeeUwU/openlink), changed between 26 December 2026 and
+> 1 January 2027, starting from v0.3.0 (`8741014`). It adds one solid vibration per hit, pairing and encryption, recovery after a dropped
+> frame, and less sound delay. Newer changes of the original are not in here.
+>
+> **[Quest 3 over USB at 120 Hz: OpenLink against Meta Link](docs/QUEST3-LINK-COMPARISON.md)** has all measurements and the reasons
+> for each change, tested with Beat Saber 1.47.0.
+
 Zero compromises, high performance, SteamVR native PCVR streamer for Meta Quest headsets
 
 ## Why
@@ -50,7 +57,7 @@ headset-side rows only differ where the PC side does.
 | Quest boundary and floor in SteamVR | ✅ Done | ✅ Done |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
-| Pairing; everything encrypted | 🟡 Done, not tried on a headset yet | 🟡 Written, not built or tried |
+| Pairing; everything encrypted | ✅ Done, used on a Quest 3 over USB | 🟡 Written, not built or tried |
 | Statistics screen | ✅ Done | ✅ Done |
 | "Gather logs" for bug reports | ✅ Done | ✅ Done |
 
