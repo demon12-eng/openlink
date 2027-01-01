@@ -197,6 +197,35 @@ impl Outgoing {
     }
 }
 
+/// Hands frames to the sender thread. One that it cannot take is gone although the encoder's later
+/// frames refer to it, and the headset cannot tell: the sender numbers frames, so it sees no gap.
+/// Whoever queues a frame therefore has to ask the encoder for an IDR if this fails; without that
+/// the picture stayed broken for as long as the stream ran.
+#[derive(Clone)]
+struct Queue {
+    sender: std::sync::mpsc::SyncSender<Outgoing>,
+    /// Debug: `OPENLINK_DROP_EVERY=N` drops every Nth frame here, as a busy sender does.
+    drop_every: Option<u32>,
+    queued: u32,
+}
+
+impl Queue {
+    fn new(sender: std::sync::mpsc::SyncSender<Outgoing>) -> Self {
+        let drop_every = std::env::var("OPENLINK_DROP_EVERY").ok().and_then(|n| n.parse().ok()).filter(|&n| n > 0);
+        Self { sender, drop_every, queued: 0 }
+    }
+
+    /// Whether the sender took the frame. If not, it is still busy with the previous ones.
+    #[must_use]
+    fn push(&mut self, frame: Outgoing) -> bool {
+        self.queued = self.queued.wrapping_add(1);
+        if self.drop_every.is_some_and(|n| self.queued % n == 0) {
+            return false;
+        }
+        self.sender.try_send(frame).is_ok()
+    }
+}
+
 /// Sends frames to the headset from its own thread, paced: Wi-Fi access points drop from a
 /// few hundred back-to-back datagrams once their queue fills. Ends when the sender is dropped.
 fn spawn_sender(sink: Option<Arc<HeadsetLink>>) -> std::sync::mpsc::SyncSender<Outgoing> {
@@ -423,7 +452,7 @@ struct Finisher {
 }
 
 impl Finisher {
-    fn new(sender: std::sync::mpsc::SyncSender<Outgoing>) -> Self {
+    fn new(mut queue: Queue) -> Self {
         let (jobs, rx) = std::sync::mpsc::sync_channel::<FinishJob>(1);
         let (done_tx, done) = std::sync::mpsc::sync_channel::<FinishDone>(1);
         let thread = std::thread::Builder::new()
@@ -439,7 +468,7 @@ impl Finisher {
                     let result = match info {
                         Some(info) if early => {
                             let (tx, pieces) = std::sync::mpsc::channel();
-                            send_error = sender.try_send(Outgoing { info, len: None, pieces }).is_err();
+                            send_error = !queue.push(Outgoing { info, len: None, pieces });
                             pending.finish_in_parts(encode, |part| {
                                 let _ = tx.send(match part {
                                     Some(bytes) => Piece::Bytes(bytes.to_vec()),
@@ -454,7 +483,7 @@ impl Finisher {
                         let bytes = bitstream.len();
                         let kept = keep.then(|| bitstream.clone());
                         if let Some(info) = info.filter(|_| !early) {
-                            send_error = sender.try_send(Outgoing::complete(info, bitstream)).is_err();
+                            send_error = !queue.push(Outgoing::complete(info, bitstream));
                         }
                         (bytes, kept)
                     });
@@ -873,7 +902,7 @@ struct Connection<'a> {
     dump_poses: Option<std::fs::File>,
     stats_frames_total: u64,
     /// Frames for the sender thread, which paces them onto the network.
-    sender: std::sync::mpsc::SyncSender<Outgoing>,
+    queue: Queue,
     /// A frame sent while it was being encoded turned out different at the end: they are only
     /// sent complete from then on.
     torn: bool,
@@ -920,7 +949,7 @@ impl<'a> Connection<'a> {
             imports: HashMap::new(),
             pipeline: None,
             dump,
-            sender: spawn_sender(shared.sink.clone()),
+            queue: Queue::new(spawn_sender(shared.sink.clone())),
             torn: false,
             stats: Stats::default(),
             window_stats: Stats::default(),
@@ -1157,11 +1186,16 @@ impl<'a> Connection<'a> {
         if p.encoder.pipelined() {
             // This frame was converted while the previous one encoded; that encode must be
             // finished before this one is submitted (they share the bitstream buffer).
-            let finisher = p.finisher.get_or_insert_with(|| Finisher::new(self.sender.clone()));
+            let finisher = p.finisher.get_or_insert_with(|| Finisher::new(self.queue.clone()));
             let previous = finisher.wait();
             if let Some((_, done)) = &previous {
                 match &done.result {
-                    Ok((bytes, _)) => p.encoder.finished(*bytes, done.idr),
+                    Ok((bytes, _)) => {
+                        p.encoder.finished(*bytes, done.idr);
+                        if done.send_error {
+                            p.encoder.request_idr(); // this very frame; see `Queue`
+                        }
+                    }
                     Err(e) => {
                         if e.lost {
                             ctx.mark_lost();
@@ -1199,7 +1233,10 @@ impl<'a> Connection<'a> {
         let mut send_error = false;
         if let Some(info) = info {
             // A failure: the sender is still busy with the previous frame.
-            send_error = self.sender.try_send(Outgoing::complete(info, bitstream)).is_err();
+            send_error = !self.queue.push(Outgoing::complete(info, bitstream));
+        }
+        if let Some(p) = self.pipeline.as_mut().filter(|_| send_error) {
+            p.encoder.request_idr(); // the next frame; see `Queue`
         }
         self.count_frame(&meta, bytes, idr, t2 - t1, send_error);
         Ok(())
@@ -1824,5 +1861,34 @@ fn fill_pattern(buf: &mut [u8], w: usize, h: usize, half: usize, frame: u32) {
             uv[y * w + 2 * x] = 128u8.wrapping_add(((lx / 64) % 4 * 12) as u8);
             uv[y * w + 2 * x + 1] = 128u8.wrapping_sub(((ly / 64) % 4 * 12) as u8);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> Outgoing {
+        let info = video::FrameInfo { idr: false, render_pose: proto::Pose::IDENTITY, present_ns: 0, foveation: None };
+        Outgoing::complete(info, vec![1])
+    }
+
+    #[test]
+    fn a_frame_the_sender_has_no_room_for_is_reported() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut queue = Queue { sender: tx, drop_every: None, queued: 0 };
+        assert!(queue.push(frame()));
+        assert!(!queue.push(frame()), "nobody took the first one yet");
+        rx.recv().unwrap();
+        assert!(queue.push(frame()));
+    }
+
+    #[test]
+    fn frames_dropped_for_debugging_are_reported_too() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(9);
+        let mut queue = Queue { sender: tx, drop_every: Some(3), queued: 0 };
+        let taken: Vec<bool> = (0..6).map(|_| queue.push(frame())).collect();
+        assert_eq!(taken, [true, true, false, true, true, false]);
+        assert_eq!(rx.try_iter().count(), 4);
     }
 }
