@@ -51,6 +51,12 @@ pub struct Context {
 pub const VENDOR_AMD: u32 = 0x1002;
 pub const VENDOR_NVIDIA: u32 = 0x10de;
 
+/// Which of the encode family's `count` queues to use: `wanted` (`OPENLINK_ENCODE_QUEUE`), or the
+/// first. A number the GPU does not have falls back to its last.
+fn encode_queue_index(count: u32, wanted: Option<&str>) -> u32 {
+    wanted.and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(0).min(count.saturating_sub(1))
+}
+
 /// How long one wait for a convert or encode lasts before it is logged and repeated.
 pub const GPU_TIMEOUT_NS: u64 = 1_000_000_000;
 /// Longest a convert or encode may take in all before the GPU is presumed hung. A wait that
@@ -231,6 +237,7 @@ impl Context {
         // SAFETY: arrays sized from the _len call.
         unsafe { instance.get_physical_device_queue_family_properties2(pdev, &mut families) };
         let flags: Vec<vk::QueueFlags> = families.iter().map(|f| f.queue_family_properties.queue_flags).collect();
+        let counts: Vec<u32> = families.iter().map(|f| f.queue_family_properties.queue_count).collect();
         drop(families);
         let compute_family = flags
             .iter()
@@ -245,6 +252,9 @@ impl Context {
                     && v.video_codec_operations.contains(vk::VideoCodecOperationFlagsKHR::ENCODE_H265)
             })
             .ok_or("no H.265 encode queue")? as u32;
+        let encode_queues = counts[encode_family as usize];
+        let encode_index = encode_queue_index(encode_queues, std::env::var("OPENLINK_ENCODE_QUEUE").ok().as_deref());
+        log::info!("video: encode queue {encode_index} of {encode_queues}");
 
         // High global priority where the driver grants it: the GPU then runs our convert and
         // encode ahead of the game's rendering instead of after it, the way the compositor's
@@ -252,22 +262,22 @@ impl Context {
         // (a 2 ms convert took 14 to 37 ms at 144 Hz). Drivers may refuse it to processes
         // without the right privileges (`ERROR_NOT_PERMITTED`): then normal priority.
         let device = match global_priority {
-            Some(ext) => match Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, Some(ext)) {
+            Some(ext) => match Self::create_device(&instance, pdev, compute_family, (encode_family, encode_index), quantization_map, Some(ext)) {
                 Ok(d) => {
                     log::info!("video: GPU queues at high priority");
                     Ok(d)
                 }
                 Err(e) => {
                     log::info!("video: GPU queues at normal priority (high refused: {e:?})");
-                    Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, None)
+                    Self::create_device(&instance, pdev, compute_family, (encode_family, encode_index), quantization_map, None)
                 }
             },
-            None => Self::create_device(&instance, pdev, compute_family, encode_family, quantization_map, None),
+            None => Self::create_device(&instance, pdev, compute_family, (encode_family, encode_index), quantization_map, None),
         };
         let device = check(device, "vkCreateDevice")?;
         // SAFETY: families/indices requested above.
         let (compute_queue, encode_queue) =
-            unsafe { (device.get_device_queue(compute_family, 0), device.get_device_queue(encode_family, 0)) };
+            unsafe { (device.get_device_queue(compute_family, 0), device.get_device_queue(encode_family, encode_index)) };
         let load = |name: &CStr| unsafe {
             std::mem::transmute(instance.get_device_proc_addr(device.handle(), name.as_ptr()))
         };
@@ -415,11 +425,13 @@ impl Context {
         instance: &ash::Instance,
         pdev: vk::PhysicalDevice,
         compute_family: u32,
-        encode_family: u32,
+        (encode_family, encode_index): (u32, u32),
         quantization_map: bool,
         global_priority: Option<&CStr>,
     ) -> std::result::Result<ash::Device, vk::Result> {
         let prio = [1.0];
+        // Queues are handed out from 0 on, so the ones before the wanted one come along unused.
+        let encode_prio = vec![1.0; encode_index as usize + 1];
         let mut high = [
             vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(vk::QueueGlobalPriorityKHR::HIGH),
             vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(vk::QueueGlobalPriorityKHR::HIGH),
@@ -427,7 +439,7 @@ impl Context {
         let [high_compute, high_encode] = &mut high;
         let mut queues = [
             vk::DeviceQueueCreateInfo::default().queue_family_index(compute_family).queue_priorities(&prio),
-            vk::DeviceQueueCreateInfo::default().queue_family_index(encode_family).queue_priorities(&prio),
+            vk::DeviceQueueCreateInfo::default().queue_family_index(encode_family).queue_priorities(&encode_prio),
         ];
         let mut ext_ptrs: Vec<_> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
         if let Some(ext) = global_priority {
