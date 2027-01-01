@@ -55,9 +55,10 @@ const CATCH_UP_AFTER: u32 = 30;
 /// picture is lit, and its compositor needs it by 12.4 ms before (Quest 3 at 90 Hz). In a test
 /// that made pictures come late on purpose, 940 display frames waited up to 3.4 ms and none was
 /// missed: after a frame that took longer, the runtime starts the next one earlier. Shorter at
-/// higher rates, where it has less time to give.
+/// higher rates, where it has less time to give: 3 ms at 120 Hz. It must stay the exception (about
+/// one frame in fifty): the runtime takes a wait in every frame for a slow app.
 pub fn wait_ns(period_ns: i64) -> i64 {
-    (period_ns / 6).clamp(0, 2_000_000)
+    (period_ns * 9 / 25).clamp(0, 3_400_000)
 }
 
 /// How to move SteamVR's vsync so that pictures arrive with the right margin.
@@ -206,7 +207,9 @@ impl<T> Pictures<T> {
         (now_ns - stamp_ns - self.usual_ns).div_euclid(period_ns)
     }
 
-    /// How long before their display frame pictures should arrive: long enough for 99 in 100.
+    /// How long before their display frame pictures should arrive: long enough for 99 in 100,
+    /// less what a late one is waited for ([`wait_ns`]) beyond the sixth of a frame that comes on
+    /// top. That wait costs only the late picture time, the margin every picture.
     /// Those later than any margin would cover (a stall somewhere) do not count, as they come
     /// too late with a long margin as well.
     pub fn margin_ns(&self, period_ns: i64) -> i64 {
@@ -214,7 +217,8 @@ impl<T> Pictures<T> {
         let spread = if self.lateness.len() < SPREAD_OVER / 3 { None } else { quantile(coverable, 0.99) };
         let margin = spread.map_or(*MARGIN_NS.end(), |s| (s + RESERVE_NS).clamp(*MARGIN_NS.start(), *MARGIN_NS.end()));
         // At 207 Hz a display frame is 4.8 ms: 6 ms before one is 1.2 ms before the last.
-        margin.min(period_ns * 7 / 10)
+        let covered = margin.min(period_ns * 7 / 10);
+        (covered + period_ns / 6 - wait_ns(period_ns)).max(*MARGIN_NS.start()).min(covered)
     }
 
     /// Asked every display frame: how to shift SteamVR's vsync, every few seconds and as soon as
@@ -379,11 +383,27 @@ mod tests {
     }
 
     #[test]
-    fn erratic_pictures_get_a_long_margin() {
+    fn late_pictures_are_waited_for_rather_than_all_delayed() {
+        // Beat Saber at 120 Hz, 190 Mbit/s, on a Quest 3: a picture in twenty 2.4 ms late or more.
+        let late = |_: usize, n: &mut Noise| {
+            0.6 * n.normal() + if n.uniform() < 0.3 { -1.15 * (1.0 - n.uniform()).ln() } else { 0.0 }
+        };
+        let period = 1000.0 / 120.0;
+        let s = stream_at(period * MS, 36_000, 1.0, late);
+        let (age, _) = settled(&s, 3000);
+        assert!(age < 3.5, "taken {age} ms after arriving");
+        // With a margin for 99 in 100 and 1.4 ms of waiting it was 4.9 ms, and as many repeats.
+        let repeats = s.repeats.iter().filter(|f| **f >= 3000).count();
+        assert!(repeats < 33_000 / 400, "{repeats} repeats");
+        assert!(s.waits < 36_000 / 30, "{} waits", s.waits);
+    }
+
+    #[test]
+    fn erratic_pictures_get_a_longer_margin() {
         let s = stream(5400, 5.0, |_, n| 2.4 * n.normal());
-        assert!(s.margin_ms > 5.0, "margin {}", s.margin_ms);
         let (age, late) = settled(&s, 2700);
-        assert!((5.0..6.8).contains(&age), "{age}");
+        assert!(s.margin_ms > 4.0, "margin {}", s.margin_ms);
+        assert!((4.0..5.3).contains(&age), "{age}");
         // Hardly more than the fixed 6 ms this replaces would miss.
         let missed = s.repeats.iter().filter(|f| **f >= 2700).count();
         assert!(missed < 27 && late < 54, "{missed} repeats and {late} late pictures of 2700");
@@ -391,7 +411,7 @@ mod tests {
 
     #[test]
     fn waits_for_a_picture_that_is_a_little_late() {
-        // One in 300 comes 3.8 ms late: more than the 3 ms margin, but within the wait.
+        // One in 300 comes 3.8 ms late: more than the 3 ms margin, but within the wait after it.
         let s = stream(5400, 5.0, |i, n| 0.15 * n.normal() + if i % 300 == 0 { 3.8 } else { 0.0 });
         assert!(s.waits > 5, "{} waits", s.waits);
         assert!(s.repeats.iter().all(|f| *f < 1200), "{:?}", s.repeats);

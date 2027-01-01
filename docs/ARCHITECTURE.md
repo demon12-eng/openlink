@@ -383,7 +383,8 @@ for. What could go without a worse or less smooth picture:
   the last twelve came short: when a busy PC delays half of the pictures for some seconds, shifting
   does not help.
 - *Waiting for a late one.* If the picture is not there when the app's frame starts, the app waits
-  for it, up to 1.9 ms at 90 Hz, instead of showing the last one again. Of 940 frames that waited,
+  for it, up to 3.4 ms (3 ms at 120 Hz), instead of showing the last one again, and the margin is that
+  much shorter for it. Of 940 frames that waited,
   up to 3.4 ms in a test, none missed the display: the compositor needs a frame 12.4 ms before the
   photons.
 - *After a hiccup* the pictures that are now late are skipped at once. Showing each in turn left all
