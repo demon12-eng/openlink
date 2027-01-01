@@ -4,6 +4,7 @@
 //! window leaves it running in the system tray (see [`tray`]).
 //! `openlink --headless` runs the session without a window (for servers or debugging).
 //! While a headset is connected, its audio reaches the PC (see [`audio`]).
+//! `openlink --headless --pair` pairs a new headset: type the code it shows, and Enter.
 //! `openlink --dump-video PATH` also writes every encoded frame to PATH as raw H.265.
 //! `openlink --headless --gather-logs SECONDS` gathers logs as the window's "Gather logs" does
 //! for that long, prints where the zip went and exits.
@@ -24,6 +25,7 @@ mod gui;
 mod hotspot;
 mod logbuf;
 mod logcapture;
+mod pairing;
 mod session;
 mod setup;
 mod stats;
@@ -91,7 +93,9 @@ fn main() {
     let settings = Arc::new(Mutex::new(Settings::load()));
     let status = Arc::new(Mutex::new(Status::default()));
 
-    let session = match Session::start(status.clone(), settings.clone()) {
+    let pairing = Arc::new(pairing::Pairing::load());
+
+    let session = match Session::start(status.clone(), settings.clone(), pairing.clone()) {
         Ok(s) => Some(s),
         Err(e) => {
             let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -155,13 +159,16 @@ fn main() {
             drop(session);
             return;
         }
+        if args.iter().any(|a| a == "--pair") {
+            pair_in_terminal(&pairing);
+        }
         loop {
             std::thread::park();
         }
     }
 
     // Without a session there is nothing worth keeping in the background.
-    if let Err(e) = gui::run(status, settings, log_capture.clone(), session.is_some()) {
+    if let Err(e) = gui::run(status, settings, pairing, log_capture.clone(), session.is_some()) {
         log::error!("GUI failed: {e}");
     }
     // Logs being gathered when OpenLink was quit are packed, not lost.
@@ -169,6 +176,32 @@ fn main() {
     // OpenLink ends here, and its hotspot with it.
     drop(hotspot);
     drop(session);
+}
+
+/// Pairs a headset without the window: takes the code from standard input, until one is right or
+/// pairing is over.
+fn pair_in_terminal(pairing: &pairing::Pairing) {
+    pairing.open();
+    println!("Open OpenLink on the headset and type the code it shows:");
+    let mut typed = String::new();
+    while pairing.view().open_for.is_some() {
+        typed.clear();
+        if !matches!(std::io::stdin().read_line(&mut typed), Ok(n) if n > 0) {
+            pairing.close();
+            break;
+        }
+        match pairing.enter(&typed) {
+            Ok(()) => {
+                while pairing.view().checking {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            Err(e) => println!("{e}"),
+        }
+        if let Some(Ok(text) | Err(text)) = pairing.view().outcome {
+            println!("{text}");
+        }
+    }
 }
 
 /// Windows: a windowed program has no terminal, so its log and `--headless` or self-test

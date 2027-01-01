@@ -664,6 +664,26 @@ them, and vanish when it leaves, so the desktop falls back to the previous devic
 remembers the choice by node name. The headset opens its streams when `Welcome` asks for them,
 and reopens them if Android closes them (headphones plugged in).
 
+## Pairing and encryption
+
+`openlink-protocol/src/secure.rs` (feature `secure`; the driver, which only talks to the server on loopback, goes
+without), `openlink-client/src/pairing.rs` and `openlink-server/src/pairing.rs`. The listening port is open to the whole
+network, and so is the USB network link's: it takes any IPv6 link-local peer, not only the cable's.
+
+* **Keys**: each side has an X25519 key and a list of paired ones in `pairing.keys` (the settings folder on the PC, the
+  app's private folder on the headset). The file never goes into gathered logs, and codes never into any log.
+* **Connecting**: Noise `IK`, one round trip, made by the headset's tracking thread and repeated while the server has been
+  silent for a second. The same message, broadcast, is how the headset finds the PC. The server acts on it only once a
+  `Hello` arrives through the new channel, so a recorded handshake played back does not disturb a session.
+* **Pairing**: Noise `XX` to whoever answers, then SPAKE2 with the code over that handshake's hash. The code is made on the
+  headset and typed on the PC. That way the headset, too, learns that it has the right PC, without a button to press.
+  One wrong answer ends the handshake and the headset shows a new code; it stops after ten.
+* **Datagrams**: AES-256-GCM, 32 bytes more each (1432 at most, still one packet), with a 4096-wide window against
+  replays because threads send at the same time. About 0.9 us a datagram on a Ryzen 9 5950X, so 0.15 ms spread over a
+  200 KB frame's sending. Not measured on a headset.
+* **Not covered**: somebody on the network can still jam it, e.g. by using up the 40 handshakes answered per second, or see
+  how much is sent when.
+
 ## Wired connection
 
 The default connection. Two paths over the cable, tried in this order by the headset app before

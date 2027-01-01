@@ -50,6 +50,7 @@ headset-side rows only differ where the PC side does.
 | Quest boundary and floor in SteamVR | ✅ Done | ✅ Done |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ✅ Done | ✅ Done |
+| Pairing; everything encrypted | 🟡 Done, not tried on a headset yet | 🟡 Written, not built or tried |
 | Statistics screen | ✅ Done | ✅ Done |
 | "Gather logs" for bug reports | ✅ Done | ✅ Done |
 
@@ -119,6 +120,13 @@ Wi-Fi are ignored.
   out well below the default 200 Mbit/s either way.
 - After switching between the modes, the headset app needs 15 seconds without its PC before it
   looks for it another way; restarting it is quicker.
+
+## Pairing
+
+Only headsets paired with this PC can connect to it, over the cable as well as over Wi-Fi. Once for each headset: press
+"Pair a headset" in the desktop app (Home or Connection), open OpenLink on the headset, and type the code it shows. The
+picture, sound, microphone and tracking are encrypted. Paired headsets are listed, and removed, on the Connection page.
+Without the window: `openlink --headless --pair`.
 
 ## PC hotspot (Experimental)
 

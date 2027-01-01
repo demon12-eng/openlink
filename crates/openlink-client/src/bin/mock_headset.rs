@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! mock-headset [SERVER_ADDR] [--rate HZ] [--delay-ms MS] [--spin-tilted] [--video-out PATH] [--video-loss PERCENT]
-//!              [--give-up SECONDS]
+//!              [--give-up SECONDS] [--keys PATH]
 //! ```
 //!
 //! * default: head gently sways, both controllers do fast Beat Saber style vertical swings
@@ -19,11 +19,14 @@
 //! * `--video-out PATH`: write the received video stream (Annex B) to PATH. Either way, video
 //!   statistics and the frames' render poses are logged every few seconds.
 //! * `--poses-out PATH`: write each received frame's render pose to PATH, one line per frame
-//!   (present time ns, position xyz, orientation xyzw), to line up with the frames of `--video-out`.
+//!   (present time ns, position xyz, orientation xyzw, time complete here ns, bytes; both times are
+//!   on the same clock when the server is on this PC), to line up with the frames of `--video-out`.
 //! * Game audio is played out in real time (into nothing) and its level and jitter buffer
 //!   statistics are logged every few seconds. `--audio-out PATH` also writes it to PATH as raw
 //!   s16le stereo 48 kHz (`ffplay -f s16le -ar 48000 -ch_layout stereo PATH`).
 //! * `--mic-tone`: send a 440 Hz tone as the microphone (silence otherwise).
+//! * `--keys PATH`: this headset's key and paired PCs (default: in the folder for temporary files).
+//!   While the server asks for a new headset, the code to type there is printed as `code: 123 456`.
 //! * `--give-up SECONDS`: end once the server was silent this long, as the Quest app goes back to
 //!   its status screen.
 //! * `--usb`: connect through the server's USB tunnel (TCP on SERVER_ADDR's host, the port the
@@ -35,6 +38,7 @@
 
 use glam::{DQuat, DVec3};
 use openlink_client::{Client, TrackingSource};
+use openlink_protocol::secure::Keys;
 use openlink_protocol::{
     buttons, Batteries, BatteryState, Codec, ControllerModel, ControllerInput, ControllerState, Fov, HapticPulse, HeadsetInfo, Motion,
     MotionFlags, Pose, TrackingSample,
@@ -189,7 +193,21 @@ impl TrackingSource for Mock {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    // `--write-display-cache PATH`: what the driver would save for this headset, so that SteamVR
+    // starts with its display and needs no restart. Writes it and exits.
+    if args.next_if(|a| a == "--write-display-cache").is_some() {
+        let path = args.next().expect("--write-display-cache PATH");
+        let mock = Mock { start_ns: 0, delay_ns: 0, spin_tilted: false, yaw: (0.0, 0.0), yaw_steps: false, still_controllers: true };
+        let mut info = mock.info();
+        (info.eye_width, info.eye_height) = info.render_size();
+        info.current_refresh_rate = 120.0;
+        std::fs::write(&path, openlink_protocol::encode(&info)).unwrap_or_else(|e| panic!("{path}: {e}"));
+        for band in [25, 17, 16, 15] {
+            println!("band {band}%: {:?}", info.stream_size(100, band));
+        }
+        return;
+    }
     let mut server = format!("127.0.0.1:{}", openlink_protocol::SERVER_PORT);
     let mut rate = 500.0;
     let mut delay_ms = 0.0;
@@ -205,6 +223,7 @@ fn main() {
     let mut usb_network: Option<u32> = None;
     let mut video_loss = 0.0f32;
     let mut give_up: Option<f32> = None;
+    let mut keys_path = std::env::temp_dir().join("openlink-mock-headset.keys");
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rate" => rate = args.next().and_then(|v| v.parse().ok()).expect("--rate HZ"),
@@ -226,6 +245,7 @@ fn main() {
             "--usb-network" => usb_network = Some(args.next().and_then(|v| v.parse().ok()).expect("--usb-network IFINDEX")),
             // Throw away this percentage of the video datagrams, as a lossy network would.
             "--video-loss" => video_loss = args.next().and_then(|v| v.parse().ok()).expect("--video-loss PERCENT"),
+            "--keys" => keys_path = args.next().expect("--keys PATH").into(),
             "--give-up" => give_up = Some(args.next().and_then(|v| v.parse().ok()).expect("--give-up SECONDS")),
             "--yaw-hz" => yaw_hz = args.next().and_then(|v| v.parse().ok()).expect("--yaw-hz HZ"),
             "-h" | "--help" => {
@@ -252,7 +272,7 @@ fn main() {
     };
     // Through the USB tunnel's PC end directly, as the Quest app reaches it through adb.
     let mut _tunnel = None;
-    let addr = if usb {
+    let target = if usb {
         let tunnel = SocketAddr::new(addr.ip(), openlink_protocol::usb::TUNNEL_PORT);
         let opened = openlink_client::UsbTunnel::open(tunnel, std::time::Duration::from_secs(2))
             .expect("open socket")
@@ -260,16 +280,35 @@ fn main() {
                 panic!("no USB tunnel at TCP {tunnel} (is the server in USB cable mode, with the ADB fallback on?)")
             });
         _tunnel.insert(opened).addr()
-    } else if let Some(scope_id) = usb_network {
-        openlink_client::discover_usb(&mock.info(), scope_id, std::time::Duration::from_secs(3))
-            .expect("open socket")
-            .unwrap_or_else(|| panic!("no server answered on interface {scope_id} (is it in USB cable mode?)"))
-            .addr
     } else {
-        addr
+        usb_network.map_or(addr, openlink_client::usb_network)
     };
+    let keys = Keys::load(&keys_path).unwrap_or_else(|e| panic!("{}: {e}", keys_path.display()));
+    let keys = std::sync::Arc::new(std::sync::Mutex::new(keys));
+    let mut pairing = openlink_client::pairing::Pairing::default();
+    let mut shown = None;
+    let found = loop {
+        let show = |code: Option<openlink_protocol::secure::Code>| {
+            if let Some(c) = code.filter(|_| code != shown) {
+                println!("code: {c}");
+            }
+            shown = code;
+        };
+        let timeout = std::time::Duration::from_millis(500);
+        let name = mock.info().model;
+        match openlink_client::find(&keys, &mut pairing, &name, target, timeout, &AtomicBool::new(false), show) {
+            Ok(Some(found)) => break found,
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("looking for a server at {target}: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    };
+    let addr = found.addr;
+    log::info!("found {} at {addr}", found.info.name);
 
-    let mut client = Client::connect(addr).expect("open socket");
+    let mut client = Client::connect(addr, keys, found.pc).expect("open socket");
     client.simulate_video_loss(video_loss);
     if let Some(seconds) = give_up {
         client.give_up_after(std::time::Duration::from_secs_f32(seconds));
@@ -280,7 +319,7 @@ fn main() {
     let frames = client.video_frames().expect("video receiver");
     let state = client.state();
     std::thread::spawn(move || video_sink(frames, state, video_out, poses_out));
-    let (speakers, mic, state) = (client.speakers(), client.microphone().expect("open socket"), client.state());
+    let (speakers, mic, state) = (client.speakers(), client.microphone(), client.state());
     std::thread::spawn(move || audio_device(speakers, mic, state, audio_out, mic_tone));
     let stop = AtomicBool::new(false);
     client.run(&mut mock, rate, &stop);
@@ -304,7 +343,7 @@ fn video_sink(
         if let Some(poses) = &mut poses {
             let p = f.info.render_pose;
             let (t, q) = (p.position, p.orientation);
-            writeln!(poses, "{} {} {} {} {} {} {} {}", f.info.present_ns, t[0], t[1], t[2], q[0], q[1], q[2], q[3])
+            writeln!(poses, "{} {} {} {} {} {} {} {} {} {}", f.info.present_ns, t[0], t[1], t[2], q[0], q[1], q[2], q[3], f.received_ns, f.bitstream.len())
                 .expect("write poses");
         }
         count += 1;

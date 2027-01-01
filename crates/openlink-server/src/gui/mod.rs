@@ -14,6 +14,7 @@ mod widgets;
 
 use crate::config::{Settings, Theme};
 use crate::logcapture::{LogCapture, Phase};
+use crate::pairing::Pairing;
 use crate::session::Status;
 use crate::setup::{Setup, Snapshot};
 use crate::stats_window::StatsWindow;
@@ -35,6 +36,7 @@ use winit::window::WindowId;
 pub fn run(
     status: Arc<Mutex<Status>>,
     settings: Arc<Mutex<Settings>>,
+    pairing: Arc<Pairing>,
     log_capture: LogCapture,
     background: bool,
 ) -> Result<(), String> {
@@ -58,6 +60,9 @@ pub fn run(
         meters: settings::Meters::default(),
         stats_window: StatsWindow::default(),
         log_capture,
+        pairing,
+        code: String::new(),
+        code_error: None,
         setup: Setup::default(),
     };
     show(&mut event_loop, &mut app, &control)?;
@@ -164,6 +169,10 @@ struct App {
     meters: settings::Meters,
     stats_window: StatsWindow,
     log_capture: LogCapture,
+    pairing: Arc<Pairing>,
+    /// The code being typed, and what is wrong with the last one.
+    code: String,
+    code_error: Option<&'static str>,
     setup: Setup,
 }
 

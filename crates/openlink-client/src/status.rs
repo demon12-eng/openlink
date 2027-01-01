@@ -3,6 +3,7 @@
 //! tested; the Quest app draws them (`openlink-quest/src/status.rs`).
 
 use glam::{Quat, Vec3};
+use openlink_protocol::secure::Code;
 use std::time::Duration;
 
 /// How long a PC that stopped answering is waited for, with its last picture still shown, before
@@ -27,21 +28,30 @@ pub enum Via {
 pub enum Phase {
     #[default]
     Waiting,
+    /// Not paired with any PC, so none can be connected to.
+    Unpaired,
+    /// A PC waits for this to be typed.
+    Pairing(Code),
     Connecting(Via),
+    /// The PC answered, but SteamVR sends no picture yet.
+    Connected,
 }
 
 impl Phase {
     /// The title and the line below it.
-    pub fn text(self) -> [&'static str; 2] {
+    pub fn text(self) -> [String; 2] {
         let line = match self {
+            Phase::Pairing(code) => return [code.to_string(), "Type this code in OpenLink on your PC".into()],
+            Phase::Unpaired => "Choose \"Pair a headset\" on your PC",
             Phase::Waiting => "Waiting for a connection",
+            Phase::Connected => "Connected. Start SteamVR on your PC",
             Phase::Connecting(Via::UsbNetwork) => "Connecting over USB network link",
             Phase::Connecting(Via::UsbAdb) => "Connecting over USB (ADB)",
             Phase::Connecting(Via::WiFi) => "Connecting over Wi-Fi",
             Phase::Connecting(Via::Hotspot) => "Connecting over the PC hotspot",
             Phase::Connecting(Via::Address) => "Connecting to the PC",
         };
-        ["OpenLink is running", line]
+        ["OpenLink is running".into(), line.into()]
     }
 }
 

@@ -4,11 +4,15 @@
 //! * **headset**: receives tracking/input from the headset, rewrites the timestamps into PC
 //!   time and forwards them to the driver immediately; runs clock sync. Microphone audio is
 //!   queued for the audio service.
+//!
+//! What the headset and the PC say goes through an encrypted channel, which only a paired headset
+//! gets (`pairing.rs`); anything else that reaches the port is ignored.
 //! * **driver**: receives heartbeats and haptics from the SteamVR driver and routes haptics to
 //!   the headset.
 
 use crate::abr::{self, Abr};
 use crate::config::{ConnectionMode, Settings};
+use crate::pairing::{Opened, Pairing};
 use crate::stats::{self, HeadsetRates, LatencyStats, Stats};
 use openlink_protocol::{
     self as proto,
@@ -19,6 +23,7 @@ use openlink_protocol::{
     ToDriver,
 };
 use openlink_protocol::net::CloneSocket;
+use openlink_protocol::secure::{self, Channel, Handshake, PublicKey};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,6 +152,9 @@ struct Shared {
     status: Arc<Mutex<Status>>,
     settings: Arc<Mutex<Settings>>,
     headset_addr: Mutex<Option<SocketAddr>>,
+    /// The way to it.
+    channel: Mutex<Option<Arc<Channel>>>,
+    pairing: Arc<Pairing>,
     /// The headset as described to the driver (see [`driver_info`]).
     headset_info: Mutex<Option<HeadsetInfo>>,
     /// What the connected headset was told to stream.
@@ -164,6 +172,18 @@ struct Shared {
     /// The bitrate and parity the video uses now (`abr.rs`).
     abr: Mutex<Abr>,
     stop: AtomicBool,
+}
+
+impl Shared {
+    /// Sends `plain` to the connected headset, encrypted; to nobody if there is none.
+    fn send(&self, sock: &UdpSocket, plain: &[u8], to: SocketAddr) -> std::io::Result<()> {
+        let channel = self.channel.lock().unwrap().clone();
+        channel.map_or(Ok(()), |c| c.seal(plain, |d| sock.send_to(d, to)).map(|_| ()))
+    }
+
+    fn message(&self, sock: &UdpSocket, message: &ServerMessage, to: SocketAddr) {
+        let _ = self.send(sock, &proto::encode(message), to);
+    }
 }
 
 /// How long an IDR asked of the encoder may take to go out before a new loss report asks
@@ -224,7 +244,7 @@ impl HeadsetLink {
     }
 
     pub fn send(&self, datagram: &[u8], to: SocketAddr) -> std::io::Result<()> {
-        self.sock.send_to(datagram, to).map(|_| ())
+        self.shared.send(&self.sock, datagram, to)
     }
 
     /// Notes that the frame presented at `present_ns` started going out at `send_ns` or, if it
@@ -295,6 +315,7 @@ impl Session {
     pub fn start(
         status: Arc<Mutex<Status>>,
         settings: Arc<Mutex<Settings>>,
+        pairing: Arc<Pairing>,
     ) -> std::io::Result<Self> {
         let headset_sock = openlink_protocol::net::bind_udp((Ipv4Addr::UNSPECIFIED, proto::SERVER_PORT))?;
         headset_sock.set_read_timeout(Some(Duration::from_millis(10)))?;
@@ -310,6 +331,8 @@ impl Session {
             status,
             settings,
             headset_addr: Mutex::new(None),
+            channel: Mutex::new(None),
+            pairing,
             headset_info: Mutex::new(None),
             stream: Mutex::new(None),
             mic: Mutex::new(JitterBuffer::new(audio::MIC_CHANNELS, MIC_MARGIN_MS)),
@@ -461,7 +484,7 @@ fn welcome(
     // encoder) runs at that rate, not the one it happened to report.
     let mut info = info.clone();
     info.current_refresh_rate = cfg.refresh_rate;
-    let _ = sock.send_to(&proto::encode(&ServerMessage::Welcome(cfg.clone())), to);
+    shared.message(sock, &ServerMessage::Welcome(cfg.clone()), to);
     *shared.stream.lock().unwrap() = Some(cfg.clone());
     *shared.headset_addr.lock().unwrap() = Some(to);
     let for_driver = driver_info(&info);
@@ -491,7 +514,10 @@ fn welcome(
 }
 
 fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
-    let mut buf = [0u8; 2048];
+    let (mut datagram, mut plain) = ([0u8; 2048], [0u8; 2048]);
+    // The connected headset's key, and one of another version that was heard of already.
+    let mut key: Option<PublicKey> = None;
+    let mut other_version = None;
     // The connected headset's `Hello`, to work its stream out again when settings change.
     let mut hello: Option<HeadsetInfo> = None;
     let mut last_welcome = Instant::now();
@@ -539,22 +565,25 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                 CLOCK_PING_WARMUP
             };
             if last_ping.elapsed() >= interval {
-                let _ = sock.send_to(
-                    &proto::encode(&ServerMessage::ClockPing { t0: monotonic_ns() }),
-                    addr,
-                );
+                shared.message(&sock, &ServerMessage::ClockPing { t0: monotonic_ns() }, addr);
                 last_ping = Instant::now();
             }
             // Logs being gathered (`logcapture`): ask the headset for its own every second, and
             // say once when it is over (the headset also stops by itself without the repeats).
             let wanted = crate::logcapture::headset_wanted();
             if (wanted || log_capture_sent) && last_log_capture.elapsed() >= LOG_CAPTURE_REPEAT {
-                let _ = sock.send_to(&proto::encode(&ServerMessage::LogCapture { active: wanted }), addr);
+                shared.message(&sock, &ServerMessage::LogCapture { active: wanted }, addr);
                 log_capture_sent = wanted;
                 last_log_capture = Instant::now();
             }
             if let Some(info) = hello.as_ref().filter(|_| last_settings_poll.elapsed() >= SETTINGS_POLL) {
                 last_settings_poll = Instant::now();
+                if key.is_none_or(|k| !shared.pairing.knows(&k)) {
+                    log::info!("headset {addr} is not paired any more");
+                    shared.message(&sock, &ServerMessage::Disconnect, addr);
+                    disconnect(shared, &driver_sock, &mut clock);
+                    continue;
+                }
                 let cfg = stream_config(&shared.settings.lock().unwrap(), info);
                 let have = shared.stream.lock().unwrap().clone();
                 if have.as_ref() != Some(&cfg) {
@@ -564,13 +593,13 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
                     welcome(shared, &sock, &driver_sock, addr, info, cfg);
                     last_welcome = Instant::now();
                 } else if let Some(cfg) = have.filter(|_| last_welcome.elapsed() >= WELCOME_REPEAT) {
-                    let _ = sock.send_to(&proto::encode(&ServerMessage::Welcome(cfg)), addr);
+                    shared.message(&sock, &ServerMessage::Welcome(cfg), addr);
                     last_welcome = Instant::now();
                 }
             }
         }
 
-        let (n, from) = match sock.recv_from(&mut buf) {
+        let (n, from) = match sock.recv_from(&mut datagram) {
             Ok(v) => v,
             Err(e)
                 if matches!(
@@ -598,8 +627,43 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
         if mode == ConnectionMode::Hotspot && !shared.status.lock().unwrap().hotspot.accepts(from.ip()) {
             continue;
         }
-        if let Some(p) = audio::parse(&buf[..n]) {
-            if current == Some(from) && p.stream == audio::Stream::Microphone {
+        let datagram = &datagram[..n];
+        if let Some(handshake) = Handshake::parse(datagram) {
+            match handshake {
+                Ok(h) => {
+                    if let Some(reply) = shared.pairing.handshake(&h, from, mode == ConnectionMode::Hotspot) {
+                        let _ = sock.send_to(&reply, from);
+                    }
+                }
+                Err(theirs) if other_version != Some(theirs) => {
+                    other_version = Some(theirs);
+                    log::warn!("a headset app of another version is at {from} (protocol {theirs}, ours {})", proto::PROTOCOL_VERSION);
+                }
+                Err(_) => {}
+            }
+            continue;
+        }
+        // The connected headset's, or the first of one that connects. Everything else is somebody
+        // who is not paired, or a copy of what was here before.
+        let channel = shared.channel.lock().unwrap().clone().filter(|_| current == Some(from));
+        let mut connecting = None;
+        let message = match channel.as_ref().and_then(|c| c.open(datagram, &mut plain)).map(<[u8]>::len) {
+            Some(n) => &plain[..n],
+            None if !secure::is_sealed(datagram) => continue,
+            None => match shared.pairing.sealed(datagram, from, &mut plain) {
+                Opened::Nothing => continue,
+                Opened::Reply(reply) => {
+                    let _ = sock.send_to(&reply, from);
+                    continue;
+                }
+                Opened::Connected { key, channel, plain } => {
+                    connecting = Some((key, channel));
+                    plain
+                }
+            },
+        };
+        if let Some(p) = audio::parse(message) {
+            if connecting.is_none() && p.stream == audio::Stream::Microphone {
                 shared.audio_levels.microphone(p.pcm);
                 if let Some(f) = &mut mic_dump {
                     use std::io::Write;
@@ -610,7 +674,7 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
             }
             continue;
         }
-        let msg = match proto::decode::<HeadsetMessage>(&buf[..n]) {
+        let msg = match proto::decode::<HeadsetMessage>(message) {
             Ok(m) => m,
             Err(e) => {
                 log::debug!("ignoring datagram from {from}: {e}");
@@ -619,13 +683,13 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
         };
 
         if let HeadsetMessage::Hello(info) = &msg {
-            if current != Some(from) {
+            if let Some((its_key, channel)) = connecting {
                 log::info!("headset {} connected from {from}", info.model);
+                key = Some(its_key);
+                *shared.channel.lock().unwrap() = Some(channel);
                 clock = ClockSync::default();
                 shared.idr.lock().unwrap().force();
                 *shared.abr.lock().unwrap() = Abr::new(settings_max_bps(&shared.settings.lock().unwrap()));
-            }
-            if current != Some(from) {
                 shared.mic.lock().unwrap().reset();
                 // A new session starts with fresh status (clock sync and all).
                 shared.status.lock().unwrap().headset = None;
@@ -637,12 +701,8 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
             last_rx = Instant::now();
             continue;
         }
-        if current != Some(from) {
-            // Not our headset, or one still streaming to a previous run of the server: make it
-            // start over with Hello.
-            if !matches!(msg, HeadsetMessage::Disconnect) {
-                let _ = sock.send_to(&proto::encode(&ServerMessage::Disconnect), from);
-            }
+        if connecting.is_some() {
+            // It says Hello first; without that there is nothing to stream to. It connects again.
             continue;
         }
         last_rx = Instant::now();
@@ -937,6 +997,7 @@ impl LatencyMeter {
 }
 
 fn disconnect(shared: &Shared, driver_sock: &UdpSocket, clock: &mut ClockSync) {
+    *shared.channel.lock().unwrap() = None;
     *shared.headset_addr.lock().unwrap() = None;
     *shared.headset_info.lock().unwrap() = None;
     *shared.stream.lock().unwrap() = None;
@@ -1015,7 +1076,7 @@ fn driver_loop(shared: &Shared, sock: UdpSocket, headset_sock: UdpSocket) {
             }
             Ok(FromDriver::Haptics(h)) => {
                 if let Some(addr) = *shared.headset_addr.lock().unwrap() {
-                    let _ = headset_sock.send_to(&proto::encode(&ServerMessage::Haptics(h)), addr);
+                    shared.message(&headset_sock, &ServerMessage::Haptics(h), addr);
                 }
             }
             Err(proto::DecodeError::Version { peer }) => {

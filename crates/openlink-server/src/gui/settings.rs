@@ -349,6 +349,7 @@ impl App {
         if self.draft.connection == ConnectionMode::Hotspot {
             self.hotspot(ui, &st.hotspot);
         }
+        self.headsets(ui);
     }
 
     /// Hotspot mode's settings, and what to do on the headset.

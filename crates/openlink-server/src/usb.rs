@@ -429,7 +429,7 @@ fn open_tunnel(mut tcp: TcpStream) -> io::Result<Tunnel> {
     let thread = {
         let stop = stop.clone();
         std::thread::Builder::new().name("usb-tx".into()).spawn(move || {
-            if let Err(e) = usb::pump(tcp, &udp, &stop) {
+            if let Err(e) = usb::pump(tcp, &udp, usb::Local::Connected, &stop) {
                 log::info!("USB: tunnel ended: {e}");
             }
         })?

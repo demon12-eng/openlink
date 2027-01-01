@@ -11,6 +11,14 @@ postcard.workspace = true
 thiserror.workspace = true
 log.workspace = true
 socket2 = "0.6"
+# `secure`: pairing and the encrypted channel. Noise for the handshakes and the encryption, SPAKE2
+# for the code typed at pairing.
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-curve25519", "use-aes-gcm", "use-sha2", "use-getrandom"], optional = true }
+spake2 = { version = "0.4.0", optional = true }
+hmac = { version = "0.13", optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+getrandom = { version = "0.4", optional = true }
+zeroize = { version = "1.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -21,6 +29,8 @@ ash = { version = "0.38", optional = true }
 [features]
 # Linux: `gpu`, the choice of the GPU to stream from (Vulkan), for the driver and the server.
 gpu = ["dep:ash"]
+# `secure`, for the headset and the server; the driver only talks to the server on loopback.
+secure = ["dep:snow", "dep:spake2", "dep:hmac", "dep:sha2", "dep:getrandom", "dep:zeroize"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_Networking_WinSock", "Win32_System_IO"] }

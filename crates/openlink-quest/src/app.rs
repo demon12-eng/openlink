@@ -19,6 +19,7 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use glam::{Quat, Vec3};
 use openlink_client::pacing::Correction;
 use openlink_client::status::{Phase, Via, CONNECTING_SHOWN, GONE_AFTER};
+use openlink_protocol::secure::Keys;
 use openlink_client::{Client, ClientState, FrameReporter};
 use openlink_protocol::{Fov, HeadsetInfo, Pose};
 use openxr as xr;
@@ -509,7 +510,11 @@ struct Link {
 
 impl Link {
     fn phase(&self) -> Phase {
-        *self.phase.lock().unwrap()
+        let phase = *self.phase.lock().unwrap();
+        let accepted = || self.connected().is_some_and(|c| {
+            c.since.elapsed() >= CONNECTING_SHOWN && c.state.lock().unwrap().welcome.is_some()
+        });
+        if matches!(phase, Phase::Connecting(_)) && accepted() { Phase::Connected } else { phase }
     }
 
     fn connected(&self) -> Option<Arc<Connected>> {
@@ -604,7 +609,7 @@ fn eye_poses(head: &Pose, ipd: f32) -> [xr::Posef; 2] {
 
 /// A PC that was found, and what must stay open to reach it.
 struct Server {
-    addr: SocketAddr,
+    found: openlink_client::Found,
     via: Via,
     _tunnel: Option<openlink_client::UsbTunnel>,
 }
@@ -616,13 +621,16 @@ fn start_client(app: AndroidApp, mut tracking: XrTracking, link: Arc<Link>, stop
         .name("tracking".into())
         .spawn(move || {
             let mut usb_network = crate::usb_net::UsbNetwork::new(app.clone());
-            while let Some(server) = find_server(&tracking.info, &mut usb_network, &stop) {
-                log::info!("connecting to {} ({:?})", server.addr, server.via);
-                if let Err(err) = stream(&app, &mut tracking, &server, &link, &stop) {
+            let keys = Arc::new(Mutex::new(load_keys(&app)));
+            let mut search = Search { name: name(&tracking.info), keys: keys.clone(), pairing: Default::default(), link: link.clone() };
+            search.idle();
+            while let Some(server) = find_server(&mut search, &mut usb_network, &stop) {
+                log::info!("connecting to {} at {} ({:?})", server.found.info.name, server.found.addr, server.via);
+                if let Err(err) = stream(&app, &mut tracking, &server, &keys, &link, &stop) {
                     log::error!("cannot open a socket: {err}");
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                link.set(Phase::Waiting, None);
+                search.idle();
                 // The USB network may be gone, and the next PC on another one.
                 crate::usb_net::unbind_process();
             }
@@ -630,24 +638,75 @@ fn start_client(app: AndroidApp, mut tracking: XrTracking, link: Arc<Link>, stop
         .expect("spawn tracking thread");
 }
 
+/// This headset's key and paired PCs, in the app's own folder, which other apps cannot read.
+fn load_keys(app: &AndroidApp) -> Keys {
+    let keys = match app.internal_data_path() {
+        Some(dir) => Keys::load(&dir.join("pairing.keys")).map_err(|e| e.to_string()),
+        None => Err("the app has no folder".into()),
+    };
+    keys.unwrap_or_else(|e| {
+        log::error!("cannot keep pairings, so this one lasts until the app ends: {e}");
+        Keys::unsaved()
+    })
+}
+
+/// What a PC calls this headset: the model, and the end of the serial number for who has two.
+fn name(info: &HeadsetInfo) -> String {
+    let serial: Vec<char> = info.serial.chars().collect();
+    let end: String = serial[serial.len().saturating_sub(4)..].iter().collect();
+    if end.is_empty() { info.model.clone() } else { format!("{} ({end})", info.model) }
+}
+
+/// Looking for a PC, and pairing with one that asks for a headset.
+struct Search {
+    name: String,
+    keys: Arc<Mutex<Keys>>,
+    pairing: openlink_client::pairing::Pairing,
+    link: Arc<Link>,
+}
+
+impl Search {
+    /// Shows that nothing is going on.
+    fn idle(&self) {
+        let unpaired = self.keys.lock().unwrap().peers().is_empty();
+        self.link.set(if unpaired { Phase::Unpaired } else { Phase::Waiting }, None);
+    }
+
+    fn at(&mut self, target: SocketAddr, timeout: Duration, stop: &AtomicBool) -> std::io::Result<Option<openlink_client::Found>> {
+        let link = &self.link;
+        let show = |code: Option<_>| link.set(code.map_or(Phase::Waiting, Phase::Pairing), None);
+        let found = openlink_client::find(&self.keys, &mut self.pairing, &self.name, target, timeout, stop, show);
+        self.idle();
+        found
+    }
+}
+
 /// Looks for a PC until one answers: over the USB cable, as a USB network link or through ADB,
 /// else on the LAN, unless the property names one. `None` once `stop` is set.
-fn find_server(info: &HeadsetInfo, usb_network: &mut crate::usb_net::UsbNetwork, stop: &AtomicBool) -> Option<Server> {
+fn find_server(search: &mut Search, usb_network: &mut crate::usb_net::UsbNetwork, stop: &AtomicBool) -> Option<Server> {
     while !stop.load(Ordering::Acquire) {
         if let Some(addr) = server_from_property() {
-            return Some(Server { addr, via: Via::Address, _tunnel: None });
+            match search.at(addr, Duration::from_secs(1), stop) {
+                Ok(Some(found)) => return Some(Server { found, via: Via::Address, _tunnel: None }),
+                Ok(None) => log::info!("no paired OpenLink server at {addr} yet"),
+                Err(err) => {
+                    log::warn!("looking for a server at {addr}: {err}");
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            continue;
         }
         // The USB cable as a network link (NCM, no developer mode needed), once the
         // user has approved it. The process is bound to that network so the client's
         // sockets use it; if no server answers there, it is unbound again for the rest.
         if let Some(link) = usb_network.poll() {
             match crate::usb_net::bind_process(&link) {
-                Ok(()) => match openlink_client::discover_usb(info, link.scope_id, Duration::from_secs(1)) {
+                Ok(()) => match search.at(openlink_client::usb_network(link.scope_id), Duration::from_secs(1), stop) {
                     Ok(Some(found)) => {
                         log::info!("server found over the USB network link ({})", link.interface);
-                        return Some(Server { addr: found.addr, via: Via::UsbNetwork, _tunnel: None });
+                        return Some(Server { found, via: Via::UsbNetwork, _tunnel: None });
                     }
-                    Ok(None) => log::info!("USB network link {} is up, but no server answers on it (is the desktop app in USB cable mode?)", link.interface),
+                    Ok(None) => log::info!("USB network link {} is up, but no paired server answers on it (is the desktop app in USB cable mode?)", link.interface),
                     Err(err) => log::warn!("USB network discovery: {err}"),
                 },
                 Err(err) => log::warn!("cannot use the USB network link: {err}"),
@@ -659,19 +718,23 @@ fn find_server(info: &HeadsetInfo, usb_network: &mut crate::usb_net::UsbNetwork,
         // connection is refused at once, or accepted by adbd and closed without the greeting.
         let tunnel = SocketAddr::from(([127, 0, 0, 1], openlink_protocol::usb::TUNNEL_PORT));
         match openlink_client::UsbTunnel::open(tunnel, Duration::from_millis(500)) {
-            Ok(Some(t)) => {
-                log::info!("server found over the USB cable");
-                return Some(Server { addr: t.addr(), via: Via::UsbAdb, _tunnel: Some(t) });
-            }
+            Ok(Some(t)) => match search.at(t.addr(), Duration::from_secs(1), stop) {
+                Ok(Some(found)) => {
+                    log::info!("server found over the USB cable");
+                    return Some(Server { found, via: Via::UsbAdb, _tunnel: Some(t) });
+                }
+                Ok(None) => log::info!("the USB tunnel is up, but no paired server answers through it"),
+                Err(err) => log::warn!("USB tunnel: {err}"),
+            },
             Ok(None) => {}
             Err(err) => log::warn!("USB tunnel: {err}"),
         }
-        match openlink_client::discover(info, Duration::from_secs(2)) {
+        match search.at(openlink_client::lan(), Duration::from_secs(2), stop) {
             Ok(Some(found)) => {
-                let via = if found.config.hotspot { Via::Hotspot } else { Via::WiFi };
-                return Some(Server { addr: found.addr, via, _tunnel: None });
+                let via = if found.info.hotspot { Via::Hotspot } else { Via::WiFi };
+                return Some(Server { found, via, _tunnel: None });
             }
-            Ok(None) => log::info!("no OpenLink server found on the LAN yet"),
+            Ok(None) => log::info!("no paired OpenLink server found on the LAN yet"),
             Err(err) => {
                 log::warn!("discovery: {err}");
                 std::thread::sleep(Duration::from_secs(1));
@@ -686,26 +749,21 @@ fn stream(
     app: &AndroidApp,
     tracking: &mut XrTracking,
     server: &Server,
+    keys: &Arc<Mutex<Keys>>,
     link: &Link,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
-    let mut client = Client::connect(server.addr)?;
+    let mut client = Client::connect(server.found.addr, keys.clone(), server.found.pc)?;
     client.give_up_after(GONE_AFTER);
     let output = Arc::new(Output::default());
     let connected =
-        Connected { state: client.state(), reporter: client.frame_reporter()?, output: output.clone(), since: Instant::now() };
+        Connected { state: client.state(), reporter: client.frame_reporter(), output: output.clone(), since: Instant::now() };
     link.set(Phase::Connecting(server.via), Some(connected));
     // This connection's threads end with it. (The decoder's ends with the client's frames.)
     let over = Arc::new(AtomicBool::new(false));
-    match client.log_sender() {
-        Ok(sender) => crate::logcat::spawn(sender, client.state(), over.clone()),
-        Err(err) => log::error!("cannot open a socket for the log: {err}"),
-    }
+    crate::logcat::spawn(client.log_sender(), client.state(), over.clone());
     decoder::spawn(client.video_frames().expect("video receiver"), client.state(), output);
-    match client.microphone() {
-        Ok(mic) => crate::audio::spawn(app.clone(), client.speakers(), mic, client.state(), over.clone()),
-        Err(err) => log::error!("cannot open a socket for the microphone: {err}"),
-    }
+    crate::audio::spawn(app.clone(), client.speakers(), client.microphone(), client.state(), over.clone());
     client.run(tracking, TRACKING_HZ, stop);
     over.store(true, Ordering::Release);
     Ok(())

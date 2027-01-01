@@ -6,6 +6,7 @@ use super::widgets::{card, copy_button, divider, dot, marker, notice, primary, r
 use super::{App, Page};
 use crate::config::ConnectionMode;
 use crate::logcapture::Phase;
+use crate::pairing::View;
 use crate::session::{HeadsetStatus, Status, UsbLink};
 use crate::setup::{self, Checks, Driver, Snapshot};
 use eframe::egui::{self, RichText};
@@ -15,6 +16,7 @@ use std::path::Path;
 enum Action {
     None,
     OpenSetup,
+    Pair,
     StartSteamVr,
 }
 
@@ -27,7 +29,9 @@ enum Item {
 
 impl App {
     pub(super) fn home_page(&mut self, ui: &mut egui::Ui, st: &Status, setup: &Snapshot) {
-        self.next_step(ui, st, setup);
+        let pairing = self.pairing.view();
+        self.next_step(ui, st, setup, &pairing);
+        self.pairing_card(ui, &pairing);
         self.log_result(ui);
         if let Some(e) = &st.last_error {
             notice(ui, Level::Error, "OpenLink could not start", e, |_| {});
@@ -44,7 +48,7 @@ impl App {
     }
 
     /// The state in one line, and what to do next.
-    fn next_step(&mut self, ui: &mut egui::Ui, st: &Status, setup: &Snapshot) {
+    fn next_step(&mut self, ui: &mut egui::Ui, st: &Status, setup: &Snapshot, pairing: &View) {
         // A driver that talks to us works, whatever the files look like.
         let needs_setup =
             st.driver_mismatch.is_some() || (!st.driver_connected && setup.checks.as_ref().is_some_and(|c| !c.can_stream()));
@@ -54,6 +58,12 @@ impl App {
                 "Finish setting up".to_string(),
                 "Something OpenLink needs on this PC is missing or out of date.".to_string(),
                 Action::OpenSetup,
+            )
+        } else if pairing.peers.is_empty() && st.last_error.is_none() {
+            (
+                "Pair your headset".to_string(),
+                "Only headsets paired with this PC can connect to it. This is needed once for each headset.".to_string(),
+                if pairing.open_for.is_some() { Action::None } else { Action::Pair },
             )
         } else if let Some(h) = &st.headset {
             let next = if st.driver_connected { "Put on the headset and start a game." } else { "Now start SteamVR." };
@@ -84,6 +94,12 @@ impl App {
                         self.page = Page::Setup;
                     }
                 }
+                Action::Pair => {
+                    ui.add_space(4.0);
+                    if primary(ui, "Pair a headset").clicked() {
+                        self.start_pairing();
+                    }
+                }
                 Action::StartSteamVr => {
                     ui.add_space(4.0);
                     // The next thing to do once the headset is there; before that, just possible.
@@ -108,6 +124,84 @@ impl App {
                 dot(&mut c[2], ok, text);
             });
         });
+    }
+
+    fn start_pairing(&mut self) {
+        self.pairing.open();
+        self.code.clear();
+        self.code_error = None;
+    }
+
+    /// While a headset is being paired: where to type its code. Afterwards: how it went.
+    pub(super) fn pairing_card(&mut self, ui: &mut egui::Ui, view: &View) {
+        let Some(left) = view.open_for else {
+            match &view.outcome {
+                Some(Ok(text)) => {
+                    ui.horizontal(|ui| dot(ui, true, text));
+                }
+                Some(Err(text)) => notice(ui, Level::Warning, "Headset not paired", text, |_| {}),
+                None => {}
+            }
+            return;
+        };
+        card(ui, |ui| {
+            ui.label(strong("Pair a headset", 15.0));
+            let text = match view.waiting.as_slice() {
+                [] if view.checking => "Checking the code…".to_string(),
+                [] => "Open OpenLink on the headset. It shows a code, which you type here.".to_string(),
+                [one] => format!("{one} is showing a code. Type it here:"),
+                _ => "Type the code your headset shows:".to_string(),
+            };
+            ui.add(egui::Label::new(text).wrap());
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut self.code).hint_text("123 456").desired_width(110.0);
+                let field = ui.add_enabled(!view.checking, field.font(egui::TextStyle::Heading));
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let ready = !view.checking && !view.waiting.is_empty();
+                let pressed = ui.add_enabled_ui(ready, |ui| primary(ui, "Pair")).inner.clicked();
+                if entered || pressed {
+                    self.code_error = self.pairing.enter(&self.code).err();
+                    if self.code_error.is_none() {
+                        self.code.clear();
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.pairing.close();
+                }
+                ui.weak(format!("{} s left", left.as_secs()));
+            });
+            let failed = view.outcome.as_ref().and_then(|o| o.as_ref().err()).map(String::as_str);
+            if let Some(e) = self.code_error.or(failed) {
+                ui.add(egui::Label::new(RichText::new(e).color(Level::Warning.color())).wrap());
+            }
+        });
+    }
+
+    /// The paired headsets, and pairing another one.
+    pub(super) fn headsets(&mut self, ui: &mut egui::Ui) {
+        let view = self.pairing.view();
+        card(ui, |ui| {
+            ui.label(strong("Paired headsets", 15.0));
+            ui.add(egui::Label::new(RichText::new("Only these can connect to this PC.").weak()).wrap());
+            for p in &view.peers {
+                ui.horizontal(|ui| {
+                    ui.label(&p.name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let help = "It cannot connect any more until it is paired again. If it is connected, that ends now.";
+                        if ui.small_button("Remove").on_hover_text(help).clicked() {
+                            self.pairing.remove(&p.key);
+                        }
+                    });
+                });
+            }
+            if view.peers.is_empty() {
+                ui.label("None yet.");
+            }
+            if view.open_for.is_none() && ui.button("Pair a headset").clicked() {
+                self.start_pairing();
+            }
+        });
+        self.pairing_card(ui, &view);
     }
 
     /// Where the gathered logs went, or why they did not.

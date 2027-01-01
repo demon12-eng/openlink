@@ -23,6 +23,8 @@ pub mod foveation;
 #[cfg(all(target_os = "linux", feature = "gpu"))]
 pub mod gpu;
 pub mod net;
+#[cfg(feature = "secure")]
+pub mod secure;
 pub mod time;
 pub mod usb;
 pub mod video;
@@ -32,7 +34,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: [u8; 4] = *b"OLNK";
 /// Bumped on any incompatible change to a message below.
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 
 /// [`HeadsetInfo::high_refresh_rates`] by model name, for the headset to probe before it has a
 /// `HeadsetInfo`.

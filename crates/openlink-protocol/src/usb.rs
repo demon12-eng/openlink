@@ -17,7 +17,7 @@ use std::io::{self, BufReader, Read, Write};
 use crate::net::CloneSocket;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Loopback TCP port the PC end listens on, and the headset port `adb reverse` forwards to it.
@@ -72,17 +72,40 @@ pub fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     Ok(tcp)
 }
 
-/// Relays between `tcp` and the connected `udp` socket until the TCP connection ends or `stop`
-/// is set. `udp`'s read timeout is changed.
-pub fn pump(tcp: TcpStream, udp: &UdpSocket, stop: &AtomicBool) -> io::Result<()> {
+/// Where a relay's datagrams go on the UDP side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Local {
+    /// To the peer the socket is connected to (the PC end: the session).
+    Connected,
+    /// To whoever sent the last one (the headset end: looking for the PC, pairing and streaming
+    /// each have a socket of their own).
+    LastSender,
+}
+
+/// Relays between `tcp` and `udp` until the TCP connection ends or `stop` is set. `udp`'s read
+/// timeout is changed.
+pub fn pump(tcp: TcpStream, udp: &UdpSocket, local: Local, stop: &AtomicBool) -> io::Result<()> {
+    let sender: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+    let receive = |buf: &mut [u8]| match local {
+        Local::Connected => udp.recv(buf),
+        Local::LastSender => udp.recv_from(buf).map(|(n, from)| {
+            *sender.lock().unwrap() = Some(from);
+            n
+        }),
+    };
     let done = Arc::new(AtomicBool::new(false));
     let rx = {
+        let sender = sender.clone();
         let (mut tcp, udp, done) = (BufReader::with_capacity(BATCH, tcp.clone_socket()?), udp.clone_socket()?, done.clone());
         std::thread::Builder::new().name("usb-rx".into()).spawn(move || {
             let mut buf = Box::new([0u8; 65536]);
             while let Ok(n) = read_frame(&mut tcp, &mut buf) {
                 // Refused (the peer is not running yet) is the same as a datagram lost on the way.
-                let _ = udp.send(&buf[..n]);
+                let _ = match (local, *sender.lock().unwrap()) {
+                    (Local::Connected, _) => udp.send(&buf[..n]),
+                    (Local::LastSender, Some(to)) => udp.send_to(&buf[..n], to),
+                    (Local::LastSender, None) => Ok(0),
+                };
             }
             done.store(true, Ordering::Release);
         })?
@@ -96,7 +119,7 @@ pub fn pump(tcp: TcpStream, udp: &UdpSocket, stop: &AtomicBool) -> io::Result<()
         if stop.load(Ordering::Acquire) || done.load(Ordering::Acquire) {
             break Ok(());
         }
-        match udp.recv(&mut buf) {
+        match receive(&mut buf) {
             Ok(n) => frame(&mut out, &buf[..n]),
             Err(e) if is_retry(&e) => continue,
             Err(e) => break Err(e),
@@ -104,7 +127,7 @@ pub fn pump(tcp: TcpStream, udp: &UdpSocket, stop: &AtomicBool) -> io::Result<()
         // Gather whatever else is already queued (the rest of a video frame) into this write.
         udp.set_nonblocking(true)?;
         while out.len() < BATCH {
-            match udp.recv(&mut buf) {
+            match receive(&mut buf) {
                 Ok(n) => frame(&mut out, &buf[..n]),
                 Err(_) => break,
             }
@@ -166,14 +189,14 @@ mod tests {
     fn relays_datagrams_both_ways() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let tunnel = listener.local_addr().unwrap();
-        let local = |s: &UdpSocket| s.local_addr().unwrap();
+        let addr = |s: &UdpSocket| s.local_addr().unwrap();
         let server = bind_udp((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let headset = bind_udp((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let pc_relay = bind_udp((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let hs_relay = bind_udp((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        pc_relay.connect(local(&server)).unwrap();
-        hs_relay.connect(local(&headset)).unwrap();
-        headset.connect(local(&hs_relay)).unwrap();
+        pc_relay.connect(addr(&server)).unwrap();
+        let hs_addr = addr(&hs_relay);
+        headset.connect(hs_addr).unwrap();
         crate::net::set_recv_buffer(&headset, 4 << 20);
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -182,13 +205,13 @@ mod tests {
             std::thread::spawn(move || {
                 let (mut tcp, _) = listener.accept().unwrap();
                 greet(&mut tcp).unwrap();
-                pump(tcp, &pc_relay, &stop)
+                pump(tcp, &pc_relay, Local::Connected, &stop)
             })
         };
         let tcp = connect(tunnel, Duration::from_secs(2)).unwrap();
         let hs = {
             let stop = stop.clone();
-            std::thread::spawn(move || pump(tcp, &hs_relay, &stop))
+            std::thread::spawn(move || pump(tcp, &hs_relay, Local::LastSender, &stop))
         };
 
         server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -207,6 +230,16 @@ mod tests {
             assert_eq!(n, 1400);
             assert_eq!(u32::from_le_bytes(buf[..4].try_into().unwrap()), i);
         }
+
+        // Another socket of the headset app takes over.
+        let second = bind_udp((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        second.send_to(b"it is me now", hs_addr).unwrap();
+        let (n, _) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"it is me now");
+        server.send_to(b"hello you", pc_side).unwrap();
+        let n = second.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello you");
 
         stop.store(true, Ordering::Release);
         pc.join().unwrap().unwrap();

@@ -101,8 +101,12 @@ impl StatusScreen {
     /// Draws `phase`'s text into the next image, which the layer shows from then on.
     fn show(&mut self, session: &xr::Session<xr::OpenGlEs>, phase: Phase) -> Result<(), String> {
         let text = phase.text();
-        log::info!("status screen: {}", text.join(". "));
-        let pixels = draw_text(&self.app, text)?;
+        // The code is for the user's eyes: this log can be sent to the PC.
+        match phase {
+            Phase::Pairing(_) => log::info!("status screen: a pairing code"),
+            _ => log::info!("status screen: {}", text.join(". ")),
+        }
+        let pixels = draw_text(&self.app, [&text[0], &text[1]])?;
         if self.screen.is_none() {
             let (swapchain, images) = crate::app::create_swapchain(session, (WIDTH, HEIGHT))?;
             self.screen = Some(Screen { swapchain, images, shows: None });

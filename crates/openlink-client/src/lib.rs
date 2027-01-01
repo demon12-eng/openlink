@@ -13,9 +13,13 @@
 //!
 //! The microphone goes the other way through [`Client::microphone`], from whatever thread the
 //! platform records on.
+//!
+//! All of it goes through an encrypted channel to a PC this headset is paired with ([`pairing`],
+//! `openlink_protocol::secure`), which the tracking thread asks for and the receive thread sets up.
 
 pub mod haptics;
 pub mod pacing;
+pub mod pairing;
 pub mod status;
 
 use openlink_protocol::{
@@ -25,7 +29,7 @@ use openlink_protocol::{
     video, Batteries, ControllerModel, HapticPulse, HeadsetInfo, HeadsetMessage, HeadsetVideoStats,
     PlayArea, ServerMessage, StreamConfig, TrackingSample,
 };
-use openlink_protocol::net::CloneSocket;
+use openlink_protocol::secure::{Channel, Connecting, Handshake, Keys, PcInfo, PublicKey};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -70,6 +74,8 @@ pub struct ClientState {
     pub video_overflow: u64,
     /// When the server last asked for the headset's log ([`ServerMessage::LogCapture`]).
     pub log_capture: Option<Instant>,
+    /// Counts the connections made: a new one starts with nothing known on either side.
+    pub connections: u64,
     /// When the server last showed that it is there and takes us: its clock pings (four a
     /// second) and `Welcome`s (two) count, video does not need to.
     pub last_heard: Option<Instant>,
@@ -90,8 +96,45 @@ const RX_POLL: Duration = Duration::from_millis(250);
 /// Reserve the game audio buffer keeps against Wi-Fi jitter, on top of what the jitter needs.
 const SPEAKER_MARGIN_MS: u32 = 10;
 
-pub struct Client {
+/// The server has been silent for this long: it may have started again and not know our channel any
+/// more. Its clock pings come four times a second.
+const RECONNECT_AFTER: Duration = Duration::from_secs(1);
+
+/// The socket to the server and the channel through it.
+struct Link {
     sock: UdpSocket,
+    channel: Mutex<Option<Arc<Channel>>>,
+    /// A connection asked for and not answered yet.
+    connecting: Mutex<Option<Connecting>>,
+}
+
+impl Link {
+    /// Sends nothing until there is a channel: nothing leaves the headset in the clear.
+    fn send(&self, plain: &[u8]) {
+        let channel = self.channel.lock().unwrap().clone();
+        if let Some(c) = channel {
+            let _ = c.seal(plain, |d| self.sock.send(d));
+        }
+    }
+
+    fn message(&self, message: &HeadsetMessage) {
+        self.send(&proto::encode(message));
+    }
+
+    /// Takes the server's answer to [`Link::connecting`]. Whether that made a channel.
+    fn connected(&self, reply: &Handshake) -> bool {
+        let mut connecting = self.connecting.lock().unwrap();
+        let Some((channel, _)) = connecting.as_mut().and_then(|c| c.finish(reply)) else { return false };
+        *connecting = None;
+        *self.channel.lock().unwrap() = Some(Arc::new(channel));
+        true
+    }
+}
+
+pub struct Client {
+    link: Arc<Link>,
+    keys: Arc<Mutex<Keys>>,
+    pc: PublicKey,
     server: SocketAddr,
     state: Arc<Mutex<ClientState>>,
     haptics: Receiver<HapticPulse>,
@@ -135,15 +178,9 @@ impl Silence {
 }
 
 impl Client {
-    pub fn connect(server: SocketAddr) -> std::io::Result<Self> {
-        let bind: SocketAddr = if server.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        }
-        .parse()
-        .unwrap();
-        let sock = openlink_protocol::net::bind_udp(bind)?;
+    /// To the paired PC `pc`, which is (or will be) at `server`.
+    pub fn connect(server: SocketAddr, keys: Arc<Mutex<Keys>>, pc: PublicKey) -> std::io::Result<Self> {
+        let sock = socket_for(server)?;
         sock.connect(server)?;
         openlink_protocol::net::set_recv_buffer(&sock, 4 << 20);
         let state = Arc::new(Mutex::new(ClientState::default()));
@@ -152,8 +189,9 @@ impl Client {
         let speakers = Arc::new(Mutex::new(JitterBuffer::new(audio::SPEAKER_CHANNELS, SPEAKER_MARGIN_MS)));
         let rx_speakers = speakers.clone();
 
-        let rx_sock = sock.clone_socket()?;
-        rx_sock.set_read_timeout(Some(RX_POLL))?;
+        sock.set_read_timeout(Some(RX_POLL))?;
+        let link = Arc::new(Link { sock, channel: Mutex::default(), connecting: Mutex::default() });
+        let rx_link = link.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let rx_closed = closed.clone();
         let rx_state = state.clone();
@@ -162,11 +200,12 @@ impl Client {
         std::thread::Builder::new()
             .name("openlink-rx".into())
             .spawn(move || {
-                let mut buf = [0u8; 2048];
+                let (mut buf, mut plain) = ([0u8; 2048], [0u8; 2048]);
+                let mut channel: Option<Arc<Channel>> = None;
                 let mut reassembler = video::Reassembler::default();
                 let mut rng = 0x9e37_79b9u32;
                 loop {
-                    let n = match rx_sock.recv(&mut buf) {
+                    let n = match rx_link.sock.recv(&mut buf) {
                         Ok(n) => n,
                         Err(e) => {
                             use std::io::ErrorKind::{ConnectionRefused, TimedOut, WouldBlock};
@@ -181,7 +220,23 @@ impl Client {
                             continue;
                         }
                     };
-                    if video::is_video(&buf[..n]) {
+                    if let Some(reply) = Handshake::parse(&buf[..n]) {
+                        if reply.is_ok_and(|r| rx_link.connected(&r)) {
+                            channel = rx_link.channel.lock().unwrap().clone();
+                            let mut st = rx_state.lock().unwrap();
+                            // It knows nothing of the last session, if there was one.
+                            st.welcome = None;
+                            st.log_capture = None;
+                            st.connections += 1;
+                            st.last_heard = Some(Instant::now());
+                        }
+                        continue;
+                    }
+                    // Anything else is not from our PC, or not new.
+                    let Some(datagram) = channel.as_ref().and_then(|c| c.open(&buf[..n], &mut plain)) else {
+                        continue;
+                    };
+                    if video::is_video(datagram) {
                         let loss = rx_loss.load(std::sync::atomic::Ordering::Relaxed);
                         if loss > 0 {
                             rng ^= rng << 13;
@@ -191,17 +246,17 @@ impl Client {
                                 continue;
                             }
                         }
-                        on_video(&rx_sock, &mut reassembler, &buf[..n], &video_tx, &rx_state);
+                        on_video(&rx_link, &mut reassembler, datagram, &video_tx, &rx_state);
                         continue;
                     }
-                    if let Some(p) = audio::parse(&buf[..n]) {
+                    if let Some(p) = audio::parse(datagram) {
                         if p.stream == audio::Stream::Speakers {
                             rx_speakers.lock().unwrap().push(p.seq, p.pcm);
                         }
                         continue;
                     }
                     let t1 = monotonic_ns();
-                    match proto::decode::<ServerMessage>(&buf[..n]) {
+                    match proto::decode::<ServerMessage>(datagram) {
                         Ok(ServerMessage::ClockPing { t0 }) => {
                             // Answered first: the reply's timing is what clock sync measures.
                             let pong = HeadsetMessage::ClockPong {
@@ -209,7 +264,7 @@ impl Client {
                                 t1,
                                 t2: monotonic_ns(),
                             };
-                            let _ = rx_sock.send(&proto::encode(&pong));
+                            rx_link.message(&pong);
                             rx_state.lock().unwrap().last_heard = Some(Instant::now());
                         }
                         Ok(ServerMessage::Welcome(cfg)) => {
@@ -245,7 +300,9 @@ impl Client {
             })?;
 
         Ok(Self {
-            sock,
+            link,
+            keys,
+            pc,
             server,
             state,
             haptics,
@@ -280,8 +337,8 @@ impl Client {
 
     /// For the audio input callback: sends the microphone to the PC. Only wanted when
     /// [`StreamConfig::microphone`] is set.
-    pub fn microphone(&self) -> std::io::Result<MicSender> {
-        Ok(MicSender { sock: self.sock.clone_socket()?, packetizer: Packetizer::new(audio::Stream::Microphone) })
+    pub fn microphone(&self) -> MicSender {
+        MicSender { link: self.link.clone(), packetizer: Packetizer::new(audio::Stream::Microphone) }
     }
 
     /// Complete, decodable video frames (starting at an IDR), oldest first. Can be taken once.
@@ -291,13 +348,13 @@ impl Client {
 
     /// Sends the headset's own log to the desktop app while it gathers logs
     /// ([`ClientState::log_capture_requested`]).
-    pub fn log_sender(&self) -> std::io::Result<LogSender> {
-        Ok(LogSender { sock: self.sock.clone_socket()?, seq: 0 })
+    pub fn log_sender(&self) -> LogSender {
+        LogSender { link: self.link.clone(), seq: 0 }
     }
 
     /// For the render thread: reports when frames reach the display.
-    pub fn frame_reporter(&self) -> std::io::Result<FrameReporter> {
-        Ok(FrameReporter { sock: self.sock.clone_socket()? })
+    pub fn frame_reporter(&self) -> FrameReporter {
+        FrameReporter { link: self.link.clone() }
     }
 
     /// Live session state (welcome, video statistics), shared with the receive thread.
@@ -309,12 +366,14 @@ impl Client {
         self.server
     }
 
-    /// Run until `stop` is set (or the server is given up, [`Client::give_up_after`]): say Hello
-    /// until welcomed, then stream tracking at `rate_hz`.
+    /// Run until `stop` is set (or the server is given up, [`Client::give_up_after`]): connect,
+    /// say Hello until welcomed, then stream tracking at `rate_hz`.
     pub fn run(&mut self, source: &mut impl TrackingSource, rate_hz: f64, stop: &AtomicBool) {
         let period = Duration::from_secs_f64(1.0 / rate_hz);
         let mut next = Instant::now();
         let mut last_hello: Option<Instant> = None;
+        let mut last_connect: Option<Instant> = None;
+        let mut connection = 0;
         let mut seq = 0u32;
         let mut last_status: Option<Instant> = None;
         let mut last_stats: Option<Instant> = None;
@@ -322,41 +381,51 @@ impl Client {
         let mut silence = Silence::new(next);
 
         while !stop.load(Ordering::Acquire) {
-            let (welcomed, last_heard) = {
+            let (welcomed, last_heard, connections) = {
                 let st = self.state.lock().unwrap();
-                (st.welcome.is_some(), st.last_heard)
+                (st.welcome.is_some(), st.last_heard, st.connections)
             };
             let silent = silence.tick(Instant::now(), last_heard);
             if self.give_up_after.is_some_and(|after| silent >= after) {
                 log::info!("nothing from the server for {} s; giving it up", silent.as_secs());
                 break;
             }
-            if !welcomed && last_hello.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
-                let _ = self
-                    .sock
-                    .send(&proto::encode(&HeadsetMessage::Hello(source.info())));
+            if connection != connections {
+                connection = connections;
+                last_hello = None;
+            }
+            if (connection == 0 || silent >= RECONNECT_AFTER)
+                && last_connect.is_none_or(|t| t.elapsed() >= RECONNECT_AFTER)
+            {
+                last_connect = Some(Instant::now());
+                let connecting = Connecting::new(&self.keys.lock().unwrap(), &self.pc);
+                if let Some(c) = &connecting {
+                    let _ = self.link.sock.send(c.datagram());
+                }
+                *self.link.connecting.lock().unwrap() = connecting;
+            }
+            if connection > 0 && !welcomed && last_hello.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                self.link.message(&HeadsetMessage::Hello(source.info()));
                 last_hello = Some(Instant::now());
             }
             if welcomed {
                 let sample = source.sample(monotonic_ns());
-                let _ = self
-                    .sock
-                    .send(&proto::encode(&HeadsetMessage::Tracking { seq, sample }));
+                self.link.message(&HeadsetMessage::Tracking { seq, sample });
                 seq = seq.wrapping_add(1);
                 let status_due = last_status.is_none_or(|t| t.elapsed() >= STATUS_PERIOD);
                 // A recentre moves the boundary in tracking space: send that straight away.
                 let play_area = source.play_area();
                 if let Some(a) = play_area.filter(|_| status_due || play_area != last_play_area) {
-                    let _ = self.sock.send(&proto::encode(&HeadsetMessage::PlayArea(a)));
+                    self.link.message(&HeadsetMessage::PlayArea(a));
                 }
                 last_play_area = play_area;
                 if status_due {
                     last_status = Some(Instant::now());
                     if let Some(b) = source.battery() {
-                        let _ = self.sock.send(&proto::encode(&HeadsetMessage::Battery(b)));
+                        self.link.message(&HeadsetMessage::Battery(b));
                     }
                     if let Some(c) = source.controllers() {
-                        let _ = self.sock.send(&proto::encode(&HeadsetMessage::Controllers(c)));
+                        self.link.message(&HeadsetMessage::Controllers(c));
                     }
                 }
                 if last_stats.is_none_or(|t| t.elapsed() >= STATS_PERIOD) {
@@ -372,7 +441,7 @@ impl Client {
                         recovered_frames: st.video.recovered_frames,
                     };
                     drop(st);
-                    let _ = self.sock.send(&proto::encode(&HeadsetMessage::VideoStats(stats)));
+                    self.link.message(&HeadsetMessage::VideoStats(stats));
                 }
             } else {
                 last_status = None; // report straight away once welcomed (again)
@@ -391,12 +460,12 @@ impl Client {
                 next = now; // fell behind; do not try to catch up with a burst
             }
         }
-        let _ = self.sock.send(&proto::encode(&HeadsetMessage::Disconnect));
+        self.link.message(&HeadsetMessage::Disconnect);
     }
 }
 
 fn on_video(
-    sock: &UdpSocket,
+    link: &Link,
     reassembler: &mut video::Reassembler,
     datagram: &[u8],
     frames: &SyncSender<video::Frame>,
@@ -410,11 +479,11 @@ fn on_video(
                 // The next frame would reference this one: recover with an IDR.
                 state.lock().unwrap().video_overflow += 1;
                 reassembler.require_idr();
-                let _ = sock.send(&proto::encode(&HeadsetMessage::VideoLoss { frame: f.number }));
+                link.message(&HeadsetMessage::VideoLoss { frame: f.number });
             }
         },
         Err(video::Event::Loss { frame }) => {
-            let _ = sock.send(&proto::encode(&HeadsetMessage::VideoLoss { frame }));
+            link.message(&HeadsetMessage::VideoLoss { frame });
         }
         Err(video::Event::Pending) => {}
     }
@@ -422,57 +491,117 @@ fn on_video(
     state.lock().unwrap().video = reassembler.stats;
 }
 
-/// A server that answered a discovery.
+/// A socket that reaches `target`, which may be a broadcast or multicast address.
+fn socket_for(target: SocketAddr) -> std::io::Result<UdpSocket> {
+    if target.is_ipv4() {
+        let sock = openlink_protocol::net::bind_udp("0.0.0.0:0")?;
+        sock.set_broadcast(true)?;
+        Ok(sock)
+    } else {
+        openlink_protocol::net::bind_udp("[::]:0")
+    }
+}
+
+/// A paired PC that answered.
 #[derive(Debug, Clone)]
 pub struct Found {
     pub addr: SocketAddr,
-    pub config: StreamConfig,
+    pub pc: PublicKey,
+    pub info: PcInfo,
 }
 
-/// Finds a server on the LAN: broadcasts `Hello` until one answers with `Welcome`, for up to
-/// `timeout`. The server then simply sees the real client's `Hello` as a reconnect.
-pub fn discover(info: &HeadsetInfo, timeout: Duration) -> std::io::Result<Option<Found>> {
-    discover_at(info, SocketAddr::from(([255, 255, 255, 255], proto::SERVER_PORT)), timeout)
+/// Where every server on the LAN listens.
+pub fn lan() -> SocketAddr {
+    SocketAddr::from(([255, 255, 255, 255], proto::SERVER_PORT))
 }
 
-/// Finds a server on a USB network link (NCM), which is IPv6 link-local only: `Hello` goes to
-/// the all-nodes multicast address on the interface `scope_id`. The server's USB service relays
-/// it (`server/src/usb.rs`) and answers from the PC's own link-local address.
-pub fn discover_usb(info: &HeadsetInfo, scope_id: u32, timeout: Duration) -> std::io::Result<Option<Found>> {
+/// Where a server on a USB network link (NCM) listens, which is IPv6 link-local only: the
+/// all-nodes multicast address on the interface `scope_id`. The server's USB service relays it
+/// (`server/src/usb.rs`) and answers from the PC's own link-local address.
+pub fn usb_network(scope_id: u32) -> SocketAddr {
     let all_nodes = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
-    discover_at(info, std::net::SocketAddrV6::new(all_nodes, proto::SERVER_PORT, 0, scope_id).into(), timeout)
+    std::net::SocketAddrV6::new(all_nodes, proto::SERVER_PORT, 0, scope_id).into()
 }
 
-/// Sends `Hello` to `target` (a broadcast or multicast address) until a server answers.
-fn discover_at(info: &HeadsetInfo, target: SocketAddr, timeout: Duration) -> std::io::Result<Option<Found>> {
-    let sock = if target.is_ipv4() {
-        let sock = openlink_protocol::net::bind_udp("0.0.0.0:0")?;
-        sock.set_broadcast(true)?;
-        sock
-    } else {
-        openlink_protocol::net::bind_udp("[::]:0")?
-    };
-    sock.set_read_timeout(Some(Duration::from_millis(250)))?;
-    let hello = proto::encode(&HeadsetMessage::Hello(info.clone()));
+/// Looks for a paired PC at `target` for up to `timeout`. It is asked to connect, which only that
+/// PC can answer; the connection is not used, so for the PC nothing has happened yet.
+pub fn discover_at(keys: &Keys, target: SocketAddr, timeout: Duration) -> std::io::Result<Option<Found>> {
+    if keys.peers().is_empty() {
+        return Ok(None);
+    }
+    let sock = socket_for(target)?;
+    sock.set_read_timeout(Some(Duration::from_millis(50)))?;
     let start = Instant::now();
     let mut buf = [0u8; 2048];
     while start.elapsed() < timeout {
-        sock.send_to(&hello, target)?;
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut asked: Vec<_> =
+            keys.peers().iter().filter_map(|p| Some((p.key, Connecting::new(keys, &p.key)?))).collect();
+        for (_, c) in &asked {
+            sock.send_to(c.datagram(), target)?;
+        }
+        let deadline = (Instant::now() + Duration::from_millis(500)).min(start + timeout);
         while Instant::now() < deadline {
-            match sock.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    if let Ok(ServerMessage::Welcome(config)) = proto::decode::<ServerMessage>(&buf[..n]) {
-                        let _ = sock.send_to(&proto::encode(&HeadsetMessage::Disconnect), from);
-                        return Ok(Some(Found { addr: from, config }));
+            let (n, addr) = match sock.recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset, TimedOut, WouldBlock};
+                    match e.kind() {
+                        ConnectionRefused | ConnectionReset | TimedOut | WouldBlock => continue,
+                        _ => return Err(e),
                     }
                 }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                Err(e) => return Err(e),
+            };
+            let Some(Ok(reply)) = Handshake::parse(&buf[..n]) else { continue };
+            for (pc, c) in &mut asked {
+                if let Some((_, info)) = c.finish(&reply) {
+                    return Ok(Some(Found { addr, pc: *pc, info }));
+                }
             }
         }
     }
     Ok(None)
+}
+
+/// Finds a PC at `target`: one this headset is paired with, or else, while a PC asks for a new
+/// headset, by pairing with it. `show` gets the code to show meanwhile, and `None` once it is over.
+/// While a code is shown, paired PCs are still looked for.
+pub fn find(
+    keys: &Mutex<Keys>,
+    pairing: &mut pairing::Pairing,
+    name: &str,
+    target: SocketAddr,
+    timeout: Duration,
+    stop: &AtomicBool,
+    mut show: impl FnMut(Option<openlink_protocol::secure::Code>),
+) -> std::io::Result<Option<Found>> {
+    use pairing::Progress;
+    let look = |timeout| discover_at(&keys.lock().unwrap(), target, timeout);
+    if let Some(found) = look(timeout)? {
+        return Ok(Some(found));
+    }
+    let mut showing = false;
+    let result = loop {
+        if stop.load(Ordering::Acquire) {
+            break Ok(None);
+        }
+        match pairing.step(keys, name, target, Duration::from_millis(if showing { 1500 } else { 500 })) {
+            Ok(Progress::Nobody) => break Ok(None),
+            Ok(Progress::Paired) => break look(Duration::from_secs(2)),
+            Ok(Progress::Code(code)) => {
+                show(Some(code));
+                showing = true;
+            }
+            Err(e) => break Err(e),
+        }
+        match look(Duration::from_millis(200)) {
+            Ok(None) => {}
+            found => break found,
+        }
+    };
+    if showing {
+        show(None);
+    }
+    result
 }
 
 /// The headset end of a USB cable connection ([`openlink_protocol::usb`]): a loopback UDP
@@ -493,8 +622,8 @@ impl UsbTunnel {
     /// Opens the tunnel if the PC end answers on `tunnel` (loopback [`openlink_protocol::usb::TUNNEL_PORT`] on a
     /// headset) within `timeout`; `Ok(None)` if it does not (no cable, adb not forwarding, or
     /// the server does not take ADB). The relay then lives as long as this value and reconnects
-    /// on its own when the cable or the server comes back, so the client never notices: the
-    /// server simply sees a new address and has it say Hello again.
+    /// on its own when the cable or the server comes back, so the client only notices
+    /// that the server is silent for a moment, and connects to it again.
     pub fn open(tunnel: SocketAddr, timeout: Duration) -> std::io::Result<Option<Self>> {
         use openlink_protocol::usb;
         let Ok(tcp) = usb::connect(tunnel, timeout) else {
@@ -502,31 +631,15 @@ impl UsbTunnel {
         };
         let udp = openlink_protocol::net::bind_udp((std::net::Ipv4Addr::LOCALHOST, 0))?;
         openlink_protocol::net::set_recv_buffer(&udp, 1 << 20);
-        // So that `stop` is seen without a client.
-        udp.set_read_timeout(Some(Duration::from_millis(100)))?;
         let addr = udp.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::Builder::new().name("openlink-usb".into()).spawn(move || {
-            // The client speaks first (Hello); its address is where the PC's datagrams go.
-            // Peeked, so the relay forwards it. (A full-size buffer: Windows fails a peek
-            // into a smaller one.)
-            let mut peek = vec![0u8; 65536];
-            loop {
-                if stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok((_, from)) = udp.peek_from(&mut peek) {
-                    if udp.connect(from).is_ok() {
-                        break;
-                    }
-                }
-            }
             let mut tcp = Some(tcp);
             while !stopped.load(Ordering::Acquire) {
                 if let Some(tcp) = tcp.take() {
                     log::info!("USB: tunnel up");
-                    match usb::pump(tcp, &udp, &stopped) {
+                    match usb::pump(tcp, &udp, usb::Local::LastSender, &stopped) {
                         Ok(()) if stopped.load(Ordering::Acquire) => {
                             log::info!("USB: tunnel closed");
                             return;
@@ -551,31 +664,31 @@ impl UsbTunnel {
 /// Tells the server when video frames actually reach the display, so it can measure the
 /// present-to-photon latency SteamVR should predict across.
 pub struct FrameReporter {
-    sock: UdpSocket,
+    link: Arc<Link>,
 }
 
 impl FrameReporter {
     /// Asks for SteamVR's vsync to move by `shift_ns` (+ = later).
     pub fn vsync_shift(&self, shift_ns: i64) {
-        let _ = self.sock.send(&proto::encode(&HeadsetMessage::VsyncShift { shift_ns }));
+        self.link.message(&HeadsetMessage::VsyncShift { shift_ns });
     }
 
     /// The display's measured frame period, headset clock.
     pub fn display_period(&self, period_ns: i64) {
-        let _ = self.sock.send(&proto::encode(&HeadsetMessage::DisplayPeriod { period_ns }));
+        self.link.message(&HeadsetMessage::DisplayPeriod { period_ns });
     }
 
     /// `present_ns` from the frame's info; the rest on this device's monotonic clock.
     pub fn displayed(&self, present_ns: i64, received_ns: i64, queued_ns: i64, decoded_ns: i64, display_ns: i64) {
         let msg = HeadsetMessage::FrameDisplayed { present_ns, received_ns, queued_ns, decoded_ns, display_ns };
-        let _ = self.sock.send(&proto::encode(&msg));
+        self.link.message(&msg);
     }
 }
 
 /// Sends microphone audio ([`audio::MIC_CHANNELS`] interleaved, [`audio::SAMPLE_RATE`]).
 /// See [`Client::log_sender`].
 pub struct LogSender {
-    sock: UdpSocket,
+    link: Arc<Link>,
     seq: u32,
 }
 
@@ -587,7 +700,7 @@ impl LogSender {
         for chunk in log_chunks(text, proto::MAX_LOG_TEXT) {
             let msg = HeadsetMessage::Log { stream, seq: self.seq, text: chunk.to_owned() };
             self.seq = self.seq.wrapping_add(1);
-            let _ = self.sock.send(&proto::encode(&msg));
+            self.link.message(&msg);
             sent += 1;
         }
         sent
@@ -617,16 +730,14 @@ fn log_chunks(mut text: &str, max: usize) -> impl Iterator<Item = &str> {
 }
 
 pub struct MicSender {
-    sock: UdpSocket,
+    link: Arc<Link>,
     packetizer: Packetizer,
 }
 
 impl MicSender {
     pub fn send(&mut self, samples: impl IntoIterator<Item = i16>) {
-        let sock = &self.sock;
-        self.packetizer.push(samples, |d| {
-            let _ = sock.send(d);
-        });
+        let link = &self.link;
+        self.packetizer.push(samples, |d| link.send(d));
     }
 }
 
@@ -678,29 +789,92 @@ mod tests {
         }
     }
 
+    /// The keys of a headset and a PC that are paired, and the PC's public one.
+    fn paired() -> (Arc<Mutex<Keys>>, Keys, PublicKey) {
+        use openlink_protocol::secure::{PairAccept, PairStart};
+        let (mut headset, mut pc) = (Keys::unsaved(), Keys::unsaved());
+        let parse = |d: &[u8]| d.to_vec();
+        let mut start = PairStart::new(&headset);
+        let hello = parse(start.datagram());
+        let mut accept = PairAccept::new(&pc, &Handshake::parse(&hello).unwrap().unwrap(), "PC").unwrap();
+        let reply = parse(accept.reply());
+        let (seen_pc, finish) = start.finish(&Handshake::parse(&reply).unwrap().unwrap(), "test").unwrap();
+        let seen_headset = accept.finish(&Handshake::parse(&finish).unwrap().unwrap()).unwrap();
+        headset.add(seen_pc.peer()).unwrap();
+        pc.add(seen_headset.peer()).unwrap();
+        (Arc::new(Mutex::new(headset)), pc, seen_pc.key)
+    }
+
+    /// Answers the next request to connect.
+    fn answer(server: &UdpSocket, keys: &Keys) -> (Channel, SocketAddr) {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, from) = server.recv_from(&mut buf).unwrap();
+            let Some(Ok(h)) = Handshake::parse(&buf[..n]) else { continue };
+            let info = PcInfo { name: "PC".into(), hotspot: false };
+            let (_, channel, reply) = openlink_protocol::secure::accept(keys, &h, &info).unwrap();
+            server.send_to(&reply, from).unwrap();
+            return (channel, from);
+        }
+    }
+
     /// The server goes away: the client is given up after the time asked for, not before, and
     /// what hangs on it ends too.
     #[test]
     fn a_vanished_server_is_given_up() {
         let server = proto::net::bind_udp("127.0.0.1:0").unwrap();
-        let mut client = Client::connect(server.local_addr().unwrap()).unwrap();
+        let (keys, pc_keys, pc) = paired();
+        let mut client = Client::connect(server.local_addr().unwrap(), keys, pc).unwrap();
         client.give_up_after(Duration::from_millis(600));
         let frames = client.video_frames().unwrap();
         let pings = std::thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            let (_, from) = server.recv_from(&mut buf).unwrap();
+            let (channel, from) = answer(&server, &pc_keys);
             for _ in 0..5 {
                 std::thread::sleep(Duration::from_millis(100));
-                server.send_to(&proto::encode(&ServerMessage::ClockPing { t0: 1 }), from).unwrap();
+                channel.seal(&proto::encode(&ServerMessage::ClockPing { t0: 1 }), |d| server.send_to(d, from)).unwrap();
             }
-            Instant::now()
+            // In the clear, or by somebody else: no sign of the server.
+            let end = Instant::now();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = server.send_to(&proto::encode(&ServerMessage::ClockPing { t0: 1 }), from);
+            }
+            end
         });
         client.run(&mut Still, 500.0, &AtomicBool::new(false));
-        let silent = pings.join().unwrap().elapsed();
+        let given_up = Instant::now();
+        let silent = given_up - pings.join().unwrap();
         assert!(silent >= Duration::from_millis(550), "given up after {silent:?}");
-        assert!(silent < Duration::from_secs(3), "given up only after {silent:?}");
+        assert!(silent < Duration::from_millis(1000), "given up only after {silent:?}");
         drop(client);
         assert!(frames.recv_timeout(Duration::from_secs(5)).is_err_and(|e| e == mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// A server that was started again does not know the channel: the client makes a new one.
+    #[test]
+    fn a_restarted_server_is_connected_to_again() {
+        let server = proto::net::bind_udp("127.0.0.1:0").unwrap();
+        let (keys, pc_keys, pc) = paired();
+        let mut client = Client::connect(server.local_addr().unwrap(), keys, pc).unwrap();
+        let (state, stop) = (client.state(), Arc::new(AtomicBool::new(false)));
+        let stopped = stop.clone();
+        let running = std::thread::spawn(move || client.run(&mut Still, 500.0, &stopped));
+        let hello = |channel: &Channel| {
+            let (mut buf, mut plain) = ([0u8; 2048], [0u8; 2048]);
+            loop {
+                let (n, _) = server.recv_from(&mut buf).unwrap();
+                if let Some(p) = channel.open(&buf[..n], &mut plain) {
+                    return matches!(proto::decode(p), Ok(HeadsetMessage::Hello(_)));
+                }
+            }
+        };
+        let (first, _) = answer(&server, &pc_keys);
+        assert!(hello(&first), "says Hello first");
+        let (second, _) = answer(&server, &pc_keys);
+        assert!(hello(&second), "and again");
+        assert_eq!(state.lock().unwrap().connections, 2);
+        stop.store(true, Ordering::Release);
+        running.join().unwrap();
     }
 
     #[test]
