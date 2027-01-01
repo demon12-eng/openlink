@@ -106,7 +106,7 @@ try {
     } finally { $zip.Dispose() }
     Invoke-Checked $zipalign @('-f', '-p', '4', $unaligned, $aligned)
 
-    $keystore = Join-Path $env:USERPROFILE '.android\debug.keystore'
+    $keystore = if ($env:OPENLINK_KEYSTORE) { $env:OPENLINK_KEYSTORE } else { Join-Path $env:USERPROFILE '.android\debug.keystore' }
     if (-not (Test-Path $keystore)) {
         New-Item -ItemType Directory -Force (Split-Path $keystore) | Out-Null
         Invoke-Checked keytool @('-genkeypair', '-keystore', $keystore, '-storepass', 'android', '-keypass', 'android',
